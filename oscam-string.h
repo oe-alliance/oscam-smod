@@ -12,7 +12,11 @@ char *strtoupper(char *txt);
 char *trim(char *txt);
 char *trim2(char *txt);
 char *remove_white_chars(char *txt);
+char *remove_newline_chars(const char *txt);
 bool streq(const char *s1, const char *s2);
+
+#define CS_GROUP_FMT_LEN 35
+char *cs_fmt_group(char *target, size_t target_size, group_t grp);
 
 char *cs_hexdump(int32_t m, const uint8_t *buf, int32_t n, char *target, int32_t len);
 bool gethexval_within_range(char c);
@@ -32,6 +36,9 @@ int32_t boundary(int32_t exp, int32_t n);
 int32_t array_has_nonzero_byte(uint8_t *value, int32_t length);
 
 void get_random_bytes_init(void);
+/* Cryptographic randomness. Clears dst and returns false on source failure. */
+bool get_secure_random_bytes(uint8_t *dst, uint32_t dst_len) MUST_CHECK_RESULT;
+/* Best-effort randomness. May use a non-cryptographic emergency fallback. */
 void get_random_bytes(uint8_t *dst, uint32_t dst_len);
 
 uint32_t crc32(uint32_t crc, const uint8_t *buf, uint32_t len);

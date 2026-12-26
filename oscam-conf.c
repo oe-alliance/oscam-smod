@@ -466,21 +466,21 @@ void config_set_value(const struct config_sections *conf, char *section, const c
 	}
 }
 
-static FILE *__open_config_file(const char *conf_filename, bool die_on_err)
+static FILE *__open_config_file(const char *conf_filename, bool die_on_err, bool allow_missing)
 {
 	char filename[256];
 	FILE *f = fopen(get_config_filename(filename, sizeof(filename), conf_filename), "r");
 	if(!f)
 	{
-		if(die_on_err)
+		int open_errno = errno;
+		if(die_on_err && (!allow_missing || open_errno != ENOENT))
 		{
-			fprintf(stderr, "ERROR: Cannot open file \"%s\" (errno=%d %s)", filename, errno, strerror(errno));
-			fprintf(stderr, "\n");
+			fprintf(stderr, "ERROR: Cannot open file \"%s\" (errno=%d %s)\n", filename, open_errno, strerror(open_errno));
 			exit(1);
 		}
 		else
 		{
-			cs_log_dbg(D_TRACE, "INFO: Cannot open file \"%s\" (errno=%d %s)", filename, errno, strerror(errno));
+			cs_log_dbg(D_TRACE, "INFO: Cannot open file \"%s\" (errno=%d %s)", filename, open_errno, strerror(open_errno));
 		}
 		return NULL;
 	}
@@ -489,12 +489,17 @@ static FILE *__open_config_file(const char *conf_filename, bool die_on_err)
 
 FILE *open_config_file(const char *conf_filename)
 {
-	return __open_config_file(conf_filename, false);
+	return __open_config_file(conf_filename, false, true);
 }
 
 FILE *open_config_file_or_die(const char *conf_filename)
 {
-	return __open_config_file(conf_filename, true);
+	return __open_config_file(conf_filename, true, false);
+}
+
+FILE *open_config_file_optional_or_die(const char *conf_filename)
+{
+	return __open_config_file(conf_filename, true, true);
 }
 
 
@@ -511,10 +516,10 @@ FILE *create_config_file(const char *conf_filename)
 		cs_log("ERROR: Cannot create file \"%s\" (errno=%d %s)", temp_file, errno, strerror(errno));
 		return NULL;
 	}
-	fprintf(f, "# %s generated automatically by Streamboard OSCAM %s SVN r%s\n",
-			conf_filename, CS_VERSION, CS_SVN_VERSION);
-	fprintf(f, "# Read more: https://svn.streamboard.tv/oscam.//Distribution/doc/txt/%s.txt\n\n",
-			conf_filename);
+	fprintf(f, "# %s generated automatically by Streamboard OSCam %s\n",
+			conf_filename, CS_VERSION);
+	fprintf(f, "# Read more: %s/blob/master/Distribution/doc/txt/%s.txt\n\n",
+			SCM_URL, conf_filename);
 	return f;
 }
 

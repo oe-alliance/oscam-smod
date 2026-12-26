@@ -36,10 +36,20 @@
 
 static int8_t init_lock = 0;
 
+extern int32_t exit_oscam;
+
 static CS_MUTEX_LOCK sr_lock;
 // to debug rdrtype and ftdi chip type string value in logs instead off the enumarated value
 static const char *const rdrtype_str[6] = { "SR","Infinity", "SRv2", "TripleP1", "TripleP2", "TripleP3" };
 static const char *const type_str[7] = { "TYPE_AM", "TYPE_BM", "TYPE_2232C", "TYPE_R", "TYPE_2232H", "TYPE_4232H", "TYPE_232H" };
+
+struct sr_data;
+
+struct sr_xfer_ctx
+{
+	struct sr_data *crdr_data;
+	int32_t idx;
+};
 
 struct sr_data
 {
@@ -53,6 +63,7 @@ struct sr_data
 	int32_t parity;
 	int32_t irdeto;
 	int32_t running;
+	char label[64];
 	libusb_device *usb_dev;
 	libusb_device_handle *usb_dev_handle;
 	enum smartreader_chip_type type;
@@ -76,8 +87,15 @@ struct sr_data
 	pthread_cond_t g_read_cond;
 	pthread_mutex_t g_usb_mutex;
 	pthread_cond_t g_usb_cond;
+	pthread_mutex_t transfer_mutex;
+	pthread_cond_t transfer_cond;
+	struct sr_data *next_deferred;
 	int32_t poll;
 	pthread_t rt;
+	int8_t rt_started;
+	int32_t pending_transfers;
+	uint8_t transfer_active[NUM_TXFERS];
+	struct sr_xfer_ctx xfer_ctx[NUM_TXFERS];
 	struct libusb_transfer *usbt[NUM_TXFERS];
 	unsigned char usb_buffers[NUM_TXFERS][64];
 	unsigned char modem_status;
@@ -87,6 +105,113 @@ struct sr_data
 
 static int32_t init_count;
 static int32_t current_count;
+static struct sr_data *sr_deferred_list;
+
+static void sr_destroy_resources_locked(struct sr_data *crdr_data)
+{
+	int32_t idx;
+	for(idx = 0; idx < NUM_TXFERS; idx++)
+	{
+		if(crdr_data->usbt[idx])
+		{
+			libusb_free_transfer(crdr_data->usbt[idx]);
+			crdr_data->usbt[idx] = NULL;
+		}
+	}
+	if(crdr_data->usb_dev_handle)
+	{
+		libusb_release_interface(crdr_data->usb_dev_handle, crdr_data->interface);
+#if defined(__linux__)
+//		libusb_attach_kernel_driver(crdr_data->usb_dev_handle, crdr_data->interface); // attaching kernel drive
+#endif
+		libusb_close(crdr_data->usb_dev_handle);
+		crdr_data->usb_dev_handle = NULL;
+	}
+	pthread_cond_destroy(&crdr_data->transfer_cond);
+	pthread_mutex_destroy(&crdr_data->transfer_mutex);
+	pthread_cond_destroy(&crdr_data->g_usb_cond);
+	pthread_mutex_destroy(&crdr_data->g_usb_mutex);
+	pthread_cond_destroy(&crdr_data->g_read_cond);
+	pthread_mutex_destroy(&crdr_data->g_read_mutex);
+	NULLFREE(crdr_data);
+	if(init_count > 0)
+		{ init_count--; }
+	if(current_count > 0)
+		{ current_count--; }
+	if(!current_count)
+	{
+		libusb_exit(NULL);
+	}
+}
+
+static void sr_reap_deferred_locked(void)
+{
+	struct sr_data **pp = &sr_deferred_list;
+	while(*pp)
+	{
+		struct sr_data *cur = *pp;
+		SAFE_MUTEX_LOCK(&cur->transfer_mutex);
+		int32_t pending = cur->pending_transfers;
+		SAFE_MUTEX_UNLOCK(&cur->transfer_mutex);
+		if(pending == 0)
+		{
+			*pp = cur->next_deferred;
+			cur->next_deferred = NULL;
+			sr_destroy_resources_locked(cur);
+		}
+		else
+		{
+			pp = &cur->next_deferred;
+		}
+	}
+}
+
+static void *sr_deferred_close_thread(void *p)
+{
+	struct sr_data *crdr_data = (struct sr_data *)p;
+	char label[sizeof(crdr_data->label)];
+	cs_strncpy(label, crdr_data->label, sizeof(label));
+	set_thread_name(__func__);
+
+	while(!exit_oscam)
+	{
+		SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+		int32_t pending = crdr_data->pending_transfers;
+		SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+		if(pending <= 0)
+			{ break; }
+
+		struct timeval tv = { 0, 200000 };
+		int32_t ret = libusb_handle_events_timeout(NULL, &tv);
+		if(ret < 0 && ret != LIBUSB_ERROR_INTERRUPTED)
+		{
+			SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+			if(crdr_data->pending_transfers > 0)
+			{
+				struct timespec ts;
+				add_ms_to_timespec(&ts, 500);
+				SAFE_COND_TIMEDWAIT(&crdr_data->transfer_cond, &crdr_data->transfer_mutex, &ts);
+			}
+			SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+		}
+	}
+
+	SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+	int32_t pending = crdr_data->pending_transfers;
+	SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+
+	if(pending == 0)
+	{
+		cs_writelock(__func__, &sr_lock);
+		sr_destroy_resources_locked(crdr_data);
+		sr_reap_deferred_locked();
+		cs_writeunlock(__func__, &sr_lock);
+		cs_log("SR [%s]: deferred USB transfer drain completed; resources reclaimed", label);
+	}
+
+	pthread_exit(NULL);
+	return NULL;
+}
 
 static int32_t smart_read(struct s_reader *reader, unsigned char *buff, uint32_t  size, double timeout_ms)
 {
@@ -899,66 +1024,95 @@ static int32_t smartreader_set_latency_timer(struct s_reader *reader, uint16_t  
 	return 0;
 }
 
-#if defined(__CYGWIN__)
-static WINAPI read_callback(struct libusb_transfer *transfer)
-{
-#else
 static void read_callback(struct libusb_transfer *transfer)
 {
-#endif
-	struct s_reader *reader = (struct s_reader *)transfer->user_data;
-	struct sr_data *crdr_data = reader->crdr_data;
+	struct sr_xfer_ctx *xctx = (struct sr_xfer_ctx *)transfer->user_data;
+	struct sr_data *crdr_data = xctx->crdr_data;
+	int32_t idx = xctx->idx;
+	enum libusb_transfer_status status = transfer->status;
+	char label[sizeof(crdr_data->label)];
 	int32_t copy_size;
 	int32_t ret;
 
-	if(transfer->status == LIBUSB_TRANSFER_COMPLETED)
+	cs_strncpy(label, crdr_data->label, sizeof(label));
+
+	SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+	bool closing = (crdr_data->closing != 0);
+	SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+
+	if(status == LIBUSB_TRANSFER_COMPLETED && !closing)
 	{
 		if(transfer->actual_length > 2)    //FTDI always sends modem status bytes as first 2 chars with the 232BM
 		{
+			bool buf_full = false;
 			SAFE_MUTEX_LOCK(&crdr_data->g_read_mutex);
 
 			if(crdr_data->g_read_buffer_size == sizeof(crdr_data->g_read_buffer))
 			{
-				rdr_log(reader, "SR: buffer full");
-				//if out read buffer is full then delay
-				//slightly and go around again
-				ret = libusb_submit_transfer(transfer);
-				if(ret != 0)
-					{ rdr_log(reader, "SR: submit async transfer failed with error %d", ret); }
+				buf_full = true;
 				SAFE_COND_SIGNAL(&crdr_data->g_read_cond);
-				SAFE_MUTEX_UNLOCK(&crdr_data->g_read_mutex);
-				return;
 			}
+			else
+			{
+				crdr_data->modem_status = transfer->buffer[0];
+//				rdr_log(reader, " Transfer Buf 0 = 0x%2x, Buf 1 = 0x%2x, Buf 2 = 0x%2x", transfer->buffer[0], transfer->buffer[1], transfer->buffer[2] );
+
+				copy_size = sizeof(crdr_data->g_read_buffer) - crdr_data->g_read_buffer_size > (uint32_t)transfer->actual_length - 2 ? (uint32_t)transfer->actual_length - 2 : sizeof(crdr_data->g_read_buffer) - crdr_data->g_read_buffer_size;
+				memcpy(crdr_data->g_read_buffer + crdr_data->g_read_buffer_size, transfer->buffer + 2, copy_size);
+				crdr_data->g_read_buffer_size += copy_size;
+
+				SAFE_COND_SIGNAL(&crdr_data->g_read_cond);
+			}
+			SAFE_MUTEX_UNLOCK(&crdr_data->g_read_mutex);
+			if(buf_full)
+			{
+				cs_log("SR [%s]: buffer full", label);
+			}
+		}
+		else if(transfer->actual_length == 2)
+		{
+			SAFE_MUTEX_LOCK(&crdr_data->g_read_mutex);
 			crdr_data->modem_status = transfer->buffer[0];
-//			rdr_log(reader, " Transfer Buf 0 = 0x%2x, Buf 1 = 0x%2x, Buf 2 = 0x%2x", transfer->buffer[0], transfer->buffer[1], transfer->buffer[2] );
-
-			copy_size = sizeof(crdr_data->g_read_buffer) - crdr_data->g_read_buffer_size > (uint32_t)transfer->actual_length - 2 ? (uint32_t)transfer->actual_length - 2 : sizeof(crdr_data->g_read_buffer) - crdr_data->g_read_buffer_size;
-			memcpy(crdr_data->g_read_buffer + crdr_data->g_read_buffer_size, transfer->buffer + 2, copy_size);
-			crdr_data->g_read_buffer_size += copy_size;
-
-			SAFE_COND_SIGNAL(&crdr_data->g_read_cond);
 			SAFE_MUTEX_UNLOCK(&crdr_data->g_read_mutex);
 		}
-		else
+
+		bool submit_failed = false;
+		ret = 0;
+		SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+		if(!crdr_data->closing)
 		{
-			if(transfer->actual_length == 2)
+			ret = libusb_submit_transfer(transfer);
+			if(ret == 0)
 			{
-				SAFE_MUTEX_LOCK(&crdr_data->g_read_mutex);
-				crdr_data->modem_status = transfer->buffer[0];
-				SAFE_MUTEX_UNLOCK(&crdr_data->g_read_mutex);
+				SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+				return;
 			}
+			submit_failed = true;
 		}
-
-		ret = libusb_submit_transfer(transfer);
-
-		if(ret != 0)
-			{ rdr_log(reader, "SR: submit async transfer failed with error %d", ret); }
-
+		crdr_data->transfer_active[idx] = 0;
+		if(crdr_data->pending_transfers > 0)
+			{ crdr_data->pending_transfers--; }
+		if(crdr_data->pending_transfers == 0)
+			{ SAFE_COND_SIGNAL(&crdr_data->transfer_cond); }
+		SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+		/* Do not access transfer, xctx, or crdr_data after releasing the final reference. */
+		if(submit_failed)
+			{ cs_log("SR [%s]: submit async transfer failed with error %d", label, ret); }
 	}
 	else
 	{
-		if (!crdr_data->closing && init_count) {
-			rdr_log(reader, "SR: USB bulk read failed with error %d", transfer->status);
+		SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+		bool now_closing = (crdr_data->closing != 0);
+		crdr_data->transfer_active[idx] = 0;
+		if(crdr_data->pending_transfers > 0)
+			{ crdr_data->pending_transfers--; }
+		if(crdr_data->pending_transfers == 0)
+			{ SAFE_COND_SIGNAL(&crdr_data->transfer_cond); }
+		SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+		/* Do not access transfer, xctx, or crdr_data after releasing the final reference. */
+		if(!now_closing && status != LIBUSB_TRANSFER_COMPLETED)
+		{
+			cs_log("SR [%s]: USB bulk read failed with error %d", label, status);
 		}
 	}
 }
@@ -1199,6 +1353,15 @@ static void EnableSmartReader(struct s_reader *reader, uint32_t baud_temp2, int3
 }
 
 
+static int32_t smartreader_is_running(struct sr_data *crdr_data)
+{
+	int32_t running;
+	SAFE_MUTEX_LOCK(&crdr_data->g_usb_mutex);
+	running = crdr_data->running;
+	SAFE_MUTEX_UNLOCK(&crdr_data->g_usb_mutex);
+	return running;
+}
+
 static void *ReaderThread(void *p)
 {
 	struct s_reader *reader;
@@ -1206,40 +1369,61 @@ static void *ReaderThread(void *p)
 
 	reader = (struct s_reader *)p;
 	struct sr_data *crdr_data = reader->crdr_data;
-	crdr_data->running = 1;
 
 	set_thread_name(__func__);
 
 	for(idx = 0; idx < NUM_TXFERS; idx++)
 	{
-
-		crdr_data->usbt[idx] = libusb_alloc_transfer(0);
-		libusb_fill_bulk_transfer(crdr_data->usbt[idx],
+		struct libusb_transfer *xfer = libusb_alloc_transfer(0);
+		if(!xfer)
+			{ continue; }
+		crdr_data->xfer_ctx[idx].crdr_data = crdr_data;
+		crdr_data->xfer_ctx[idx].idx = idx;
+		libusb_fill_bulk_transfer(xfer,
 								  crdr_data->usb_dev_handle,
 								  crdr_data->out_ep,
 								  crdr_data->usb_buffers[idx],
 								  64,
 								  (void *)(&read_callback),
-								  reader,
+								  &crdr_data->xfer_ctx[idx],
 								  0);
 
-		ret = libusb_submit_transfer(crdr_data->usbt[idx]);
+		SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+		if(crdr_data->closing)
+		{
+			SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+			libusb_free_transfer(xfer);
+			break;
+		}
+		crdr_data->usbt[idx] = xfer;
+		crdr_data->transfer_active[idx] = 1;
+		crdr_data->pending_transfers++;
+		ret = libusb_submit_transfer(xfer);
 		if(ret != 0)
 		{
-			rdr_log_dbg(reader, D_IFD, "libusb_submit_transfer ok");
-		} else {
+			crdr_data->pending_transfers--;
+			crdr_data->transfer_active[idx] = 0;
+			crdr_data->usbt[idx] = NULL;
+			SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+			libusb_free_transfer(xfer);
 			rdr_log_dbg(reader, D_IFD, "libusb_submit_transfer failed");
+		}
+		else
+		{
+			SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+			rdr_log_dbg(reader, D_IFD, "libusb_submit_transfer ok");
 		}
 	}
 
-	while(crdr_data->running)
+	while(smartreader_is_running(crdr_data))
 	{
-		ret = libusb_handle_events(NULL);
-		if(ret != 0)
+		struct timeval tv = { 0, 100000 };
+		ret = libusb_handle_events_timeout(NULL, &tv);
+		if(ret != 0 && ret != LIBUSB_ERROR_INTERRUPTED)
 			{ rdr_log(reader, "libusb_handle_events returned with %d", ret); }
 
 		SAFE_MUTEX_LOCK(&crdr_data->g_usb_mutex);
-		if(!crdr_data->poll)
+		if(!crdr_data->poll && crdr_data->running)
 		{
 			struct timespec timeout;
 			add_ms_to_timespec(&timeout, 2000);
@@ -1247,6 +1431,59 @@ static void *ReaderThread(void *p)
 		}
 		SAFE_MUTEX_UNLOCK(&crdr_data->g_usb_mutex);
 	}
+
+	SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+	crdr_data->closing = 1;
+	for(idx = 0; idx < NUM_TXFERS; idx++)
+	{
+		if(crdr_data->usbt[idx] && crdr_data->transfer_active[idx])
+		{
+			libusb_cancel_transfer(crdr_data->usbt[idx]);
+		}
+	}
+	SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+
+	struct timeb drain_start, drain_now;
+	cs_ftime(&drain_start);
+	while(1)
+	{
+		SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+		int32_t pending = crdr_data->pending_transfers;
+		SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+		if(pending <= 0)
+			{ break; }
+
+		cs_ftime(&drain_now);
+		int64_t elapsed = comp_timeb(&drain_now, &drain_start);
+		if(elapsed >= 2000)
+			{ break; }
+
+		int64_t remaining_ms = 2000 - elapsed;
+		int64_t wait_ms = MIN(remaining_ms, 100);
+		struct timeval drain_tv;
+		drain_tv.tv_sec = (long)(wait_ms / 1000);
+		drain_tv.tv_usec = (long)((wait_ms % 1000) * 1000);
+		ret = libusb_handle_events_timeout(NULL, &drain_tv);
+		if(ret < 0 && ret != LIBUSB_ERROR_INTERRUPTED)
+		{
+			rdr_log(reader, "SR: libusb_handle_events_timeout during close failed (%d)", ret);
+			break;
+		}
+	}
+
+	SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+	if(crdr_data->pending_transfers == 0)
+	{
+		for(idx = 0; idx < NUM_TXFERS; idx++)
+		{
+			if(crdr_data->usbt[idx])
+			{
+				libusb_free_transfer(crdr_data->usbt[idx]);
+				crdr_data->usbt[idx] = NULL;
+			}
+		}
+	}
+	SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
 
 	pthread_exit(NULL);
 }
@@ -1323,6 +1560,7 @@ static int32_t SR_Init(struct s_reader *reader)
 
 	rdr_log_dbg(reader, D_DEVICE, "SR: Looking for device %s on bus %s", dev, busname);
 	cs_writelock(__func__, &sr_lock);
+	sr_reap_deferred_locked();
 	smartreader_init(reader);
 
 	if(!init_count)
@@ -1408,17 +1646,41 @@ static int32_t SR_Init(struct s_reader *reader)
 	// start the reading thread
 	crdr_data->g_read_buffer_size = 0;
 	crdr_data->modem_status = 0 ;
+	cs_strncpy(crdr_data->label, reader->label, sizeof(crdr_data->label));
+	crdr_data->closing = 0;
+	crdr_data->running = 1;
+	crdr_data->pending_transfers = 0;
+	memset(crdr_data->transfer_active, 0, sizeof(crdr_data->transfer_active));
+	crdr_data->rt_started = 0;
 	cs_pthread_cond_init(__func__, &crdr_data->g_read_mutex, &crdr_data->g_read_cond);
 	cs_pthread_cond_init(__func__, &crdr_data->g_usb_mutex, &crdr_data->g_usb_cond);
+	cs_pthread_cond_init(__func__, &crdr_data->transfer_mutex, &crdr_data->transfer_cond);
 
 	cs_writeunlock(__func__, &sr_lock);
 	ret = start_thread("smartreader", ReaderThread, (void *)(reader), &crdr_data->rt, 0, 0);
 	if(ret)
 	{
-		--init_count;
-		--current_count;
+		cs_writelock(__func__, &sr_lock);
+		crdr_data->running = 0;
+		libusb_release_interface(crdr_data->usb_dev_handle, crdr_data->interface);
+		libusb_close(crdr_data->usb_dev_handle);
+		crdr_data->usb_dev_handle = NULL;
+		pthread_cond_destroy(&crdr_data->transfer_cond);
+		pthread_mutex_destroy(&crdr_data->transfer_mutex);
+		pthread_cond_destroy(&crdr_data->g_usb_cond);
+		pthread_mutex_destroy(&crdr_data->g_usb_mutex);
+		pthread_cond_destroy(&crdr_data->g_read_cond);
+		pthread_mutex_destroy(&crdr_data->g_read_mutex);
+		if(init_count > 0) { --init_count; }
+		if(current_count > 0) { --current_count; }
+		if(!current_count)
+		{
+			libusb_exit(NULL);
+		}
+		cs_writeunlock(__func__, &sr_lock);
 		return ERROR;
 	}
+	crdr_data->rt_started = 1;
 
 	reader->handle_nr = (long)crdr_data->usb_dev_handle + 1;
 
@@ -1686,42 +1948,64 @@ static int32_t SR_Close(struct s_reader *reader)
 {
 	struct sr_data *crdr_data = reader->crdr_data;
 	if(!crdr_data) { return OK; }
-	crdr_data->running = 0;
 	if(crdr_data->usb_dev_handle)
 	{
+		SAFE_MUTEX_LOCK(&crdr_data->g_usb_mutex);
+		crdr_data->running = 0;
+		SAFE_MUTEX_UNLOCK(&crdr_data->g_usb_mutex);
+		SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
 		crdr_data->closing = 1;
-		if (init_count >= 2)
+		SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+		if(crdr_data->rt_started)
 		{
-			init_count--;
 			smart_fastpoll(reader, 1);
-			cs_writeunlock(__func__, &sr_lock);
 			SAFE_THREAD_JOIN(crdr_data->rt, NULL);
-			smart_fastpoll(reader, 0);
-		}
-		else
-		{
-			init_count--;
+			crdr_data->rt_started = 0;
 		}
 		reader->seca_nagra_card = 0;
-		cs_writelock(__func__, &sr_lock);
-		libusb_release_interface(crdr_data->usb_dev_handle, crdr_data->interface);
-#if defined(__linux__)
-//		libusb_attach_kernel_driver(crdr_data->usb_dev_handle, crdr_data->interface); // attaching kernel drive
-#endif
-		libusb_close(crdr_data->usb_dev_handle);
-		crdr_data->usb_dev_handle = NULL;
-		cs_writeunlock(__func__, &sr_lock);
-		crdr_data->closing = 0;
-		NULLFREE(reader->crdr_data); //clearing allocated mem
-		NULLFREE(reader->csystem_data); //clearing allocated mem
-		current_count--; // this reader may be restarted now
-		if(!current_count)
+		SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+		int32_t pending = crdr_data->pending_transfers;
+		SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+		if(pending > 0)
 		{
-			libusb_exit(NULL);
+			/* libusb requires transfer structs, data buffers, and the device handle to stay
+			   valid until every cancelled transfer's completion callback has executed.
+			   Detach crdr_data from reader and hand cleanup to a detached reaper thread so
+			   resources and the USB handle are reclaimed once late completions arrive. */
+			rdr_log(reader, "WARNING: SR: %d USB transfer(s) still pending after close; deferring USB handle and buffer reclamation", pending);
+			reader->crdr_data = NULL;
+			reader->handle_nr = 0;
+			if(start_thread("sr_deferred_close", sr_deferred_close_thread, (void *)crdr_data, NULL, 1, 0))
+			{
+				cs_writelock(__func__, &sr_lock);
+				SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
+				pending = crdr_data->pending_transfers;
+				SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
+				if(pending == 0)
+				{
+					sr_destroy_resources_locked(crdr_data);
+				}
+				else
+				{
+					crdr_data->next_deferred = sr_deferred_list;
+					sr_deferred_list = crdr_data;
+				}
+				sr_reap_deferred_locked();
+				cs_writeunlock(__func__, &sr_lock);
+			}
+			return OK;
 		}
+		reader->crdr_data = NULL;
+		cs_writelock(__func__, &sr_lock);
+		sr_destroy_resources_locked(crdr_data);
+		sr_reap_deferred_locked();
+		cs_writeunlock(__func__, &sr_lock);
+	}
+	else
+	{
+		crdr_data->running = 0;
 	}
 
-	init_lock = 0;
 	reader->handle_nr = 0;
 	rdr_log(reader,"SR: smartreader closed");
 

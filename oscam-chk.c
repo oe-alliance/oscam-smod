@@ -157,10 +157,9 @@ int32_t chk_srvid_match(ECM_REQUEST *er, SIDTAB *sidtab)
 #ifdef CS_CACHEEX_AIO
 int32_t chk_srvid_disablecrccws_only_for_exception(ECM_REQUEST *er)
 {
-	int32_t nr;
 	SIDTAB *sidtab;
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next)
 	{
 		if(sidtab->disablecrccws_only_for_exception && (sidtab->num_caid | sidtab->num_provid | sidtab->num_srvid) && chk_srvid_match(er, sidtab))
 		{
@@ -172,10 +171,9 @@ int32_t chk_srvid_disablecrccws_only_for_exception(ECM_REQUEST *er)
 
 int32_t chk_srvid_no_wait_time(ECM_REQUEST *er)
 {
-	int32_t nr;
 	SIDTAB *sidtab;
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next)
 	{
 		if(sidtab->no_wait_time && (sidtab->num_caid | sidtab->num_provid | sidtab->num_srvid) && chk_srvid_match(er, sidtab))
 		{
@@ -187,10 +185,9 @@ int32_t chk_srvid_no_wait_time(ECM_REQUEST *er)
 
 int32_t chk_srvid_localgenerated_only_exception(ECM_REQUEST *er)
 {
-	int32_t nr;
 	SIDTAB *sidtab;
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next)
 	{
 		if(sidtab->lg_only_exception && (sidtab->num_caid | sidtab->num_provid | sidtab->num_srvid) && chk_srvid_match(er, sidtab))
 		{
@@ -212,7 +209,7 @@ int32_t chk_srvid(struct s_client *cl, ECM_REQUEST *er)
 		rc = 1;
 	}
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(nr = 0, sidtab = cfg.sidtab; sidtab && nr < MAX_SIDBITS; sidtab = sidtab->next, nr++)
 	{
 		if(sidtab->num_caid | sidtab->num_provid | sidtab->num_srvid)
 		{
@@ -234,7 +231,7 @@ int32_t has_srvid(struct s_client *cl, ECM_REQUEST *er)
 	int32_t nr;
 	SIDTAB *sidtab;
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(nr = 0, sidtab = cfg.sidtab; sidtab && nr < MAX_SIDBITS; sidtab = sidtab->next, nr++)
 	{
 		if(sidtab->num_srvid)
 		{
@@ -253,7 +250,7 @@ int32_t has_lb_srvid(struct s_client *cl, ECM_REQUEST *er)
 	int32_t nr;
 	SIDTAB *sidtab;
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(nr = 0, sidtab = cfg.sidtab; sidtab && nr < MAX_SIDBITS; sidtab = sidtab->next, nr++)
 	{
 		if((cl->lb_sidtabs.ok & ((SIDTABBITS)1 << nr)) && (chk_srvid_match(er, sidtab)))
 			{ return 1; }
@@ -291,7 +288,7 @@ int32_t chk_srvid_by_caid_prov(struct s_client *cl, uint16_t caid, uint32_t prov
 		rc = 1;
 	}
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(nr = 0, sidtab = cfg.sidtab; sidtab && nr < MAX_SIDBITS; sidtab = sidtab->next, nr++)
 	{
 		if(sidtab->num_caid | sidtab->num_provid)
 		{
@@ -318,7 +315,7 @@ int32_t chk_srvid_by_caid_prov_rdr(struct s_reader *rdr, uint16_t caid, uint32_t
 		rc = 1;
 	}
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(nr = 0, sidtab = cfg.sidtab; sidtab && nr < MAX_SIDBITS; sidtab = sidtab->next, nr++)
 	{
 		if(sidtab->num_caid | sidtab->num_provid)
 		{
@@ -759,32 +756,7 @@ uint8_t chk_is_fixed_fallback(struct s_reader *rdr, ECM_REQUEST *er)
 #ifdef CS_CACHEEX_AIO
 uint8_t chk_lg_only(ECM_REQUEST *er, FTAB *lg_only_ftab)
 {
-	int32_t i, k;
-
-	if(!lg_only_ftab->nfilts)
-		return 0;
-
-	for(i = 0; i < lg_only_ftab->nfilts; i++)
-	{
-		uint16_t tcaid = lg_only_ftab->filts[i].caid;
-		if(tcaid && (tcaid == er->caid || (tcaid < 0x0100 && (er->caid >> 8) == tcaid))) // caid match
-		{
-			int32_t nprids = lg_only_ftab->filts[i].nprids;
-			if(!nprids) // No Provider ->Ok
-				{ return 1; }
-
-			for(k = 0; k < nprids; k++)
-			{
-				uint32_t prid = lg_only_ftab->filts[i].prids[k];
-				if(prid == NO_PROVID_VALUE || prid == er->prid) // Provider matches
-				{
-					return 1;
-				}
-			}
-		}
-	}
-
-	return 0;
+	return chk_lg_only_cp(er->caid, er->prid, lg_only_ftab);
 }
 
 uint8_t chk_lg_only_cp(uint16_t caid, uint32_t prid, FTAB *lg_only_ftab)
@@ -905,7 +877,14 @@ int32_t matching_reader(ECM_REQUEST *er, struct s_reader *rdr)
 #endif
 
 	if(!(rdr->grp & cur_cl->grp))
-		{ return (0); }
+	{
+		char rdr_grp[CS_GROUP_FMT_LEN], cl_grp[CS_GROUP_FMT_LEN];
+		cs_log_dbg(D_TRACE, "reader %s skipped by group filter (reader=%s, client=%s)",
+			rdr->label,
+			cs_fmt_group(rdr_grp, sizeof(rdr_grp), rdr->grp),
+			cs_fmt_group(cl_grp, sizeof(cl_grp), cur_cl->grp));
+		return (0);
+	}
 
 	// Checking caids:
 	if((!er->ocaid || !chk_ctab(er->ocaid, &rdr->ctab)) && !chk_ctab(er->caid, &rdr->ctab))
@@ -1233,7 +1212,7 @@ int32_t chk_is_null_CW(uint8_t cw[])
  **/
 int8_t is_halfCW_er(ECM_REQUEST *er)
 {
-	if( caid_is_videoguard(er->caid) && (er->caid == 0x09C4 || er->caid == 0x098C || er->caid == 0x098D || er->caid == 0x0963 || er->caid == 0x09CD || er->caid == 0x0919 || er->caid == 0x093B || er->caid == 0x098E))
+	if(caid_is_videoguard(er->caid) && (er->caid != 0x09C7 && er->caid != 0x09EF))
 		{ return 1; }
 	return 0;
 }
@@ -1273,10 +1252,10 @@ int8_t chk_halfCW(ECM_REQUEST *er, uint8_t *cw)
 /**
  * Check for NULL nodeid
  **/
-int32_t chk_is_null_nodeid(uint8_t node_id[], uint8_t len)
+int32_t chk_is_null_nodeid(uint8_t node_id[])
 {
 	int8_t i;
-	for(i = 0; i < len; i++)
+	for(i = 0; i < 8; i++)
 	{
 		if(node_id[i]) { return 0; }
 	}

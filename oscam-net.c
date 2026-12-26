@@ -9,7 +9,6 @@
 #include "oscam-time.h"
 #include "oscam-work.h"
 
-extern CS_MUTEX_LOCK gethostbyname_lock;
 extern int32_t exit_oscam;
 
 #ifndef IPV6SUPPORT
@@ -34,24 +33,101 @@ static in_addr_t cs_inet_order(in_addr_t n)
 }
 #endif
 
+#define CS_INET_NTOA_SLOT_COUNT 8
+
+struct s_inet_ntoa_buffer
+{
+	uint8_t slot;
+	char text[CS_INET_NTOA_SLOT_COUNT][INET6_ADDRSTRLEN];
+};
+
+static pthread_key_t inet_ntoa_key;
+/* Initialized once during single-threaded startup before worker threads exist.
+ * This flag is only a misuse guard for cs_inet_ntoa() callers, not concurrency
+ * control for lazy initialization.
+ */
+static int8_t inet_ntoa_key_initialized = 0;
+
+static void cs_inet_ntoa_destroy_buffer(void *ptr)
+{
+	NULLFREE(ptr);
+}
+
+void cs_inet_ntoa_init(void)
+{
+	if(inet_ntoa_key_initialized)
+		{ return; }
+
+	int32_t pter = pthread_key_create(&inet_ntoa_key, cs_inet_ntoa_destroy_buffer);
+
+	if(pter)
+	{
+		fprintf_stderr("FATAL ERROR: pthread_key_create() failed in %s with error %d %s\n",
+				__func__, pter, strerror(pter));
+		exit(1);
+	}
+
+	inet_ntoa_key_initialized = 1;
+}
+
+static char *cs_inet_ntoa_get_buffer(void)
+{
+	struct s_inet_ntoa_buffer *buffer = NULL;
+	int32_t pter;
+
+	if(!inet_ntoa_key_initialized)
+	{
+		fprintf_stderr("FATAL ERROR: cs_inet_ntoa_init() was not called before %s\n", __func__);
+		exit(1);
+	}
+
+	buffer = pthread_getspecific(inet_ntoa_key);
+	if(!buffer)
+	{
+		if(!cs_malloc(&buffer, sizeof(*buffer)))
+		{
+			fprintf_stderr("FATAL ERROR: cs_malloc() failed in %s\n", __func__);
+			exit(1);
+		}
+
+		pter = pthread_setspecific(inet_ntoa_key, buffer);
+		if(pter)
+		{
+			fprintf_stderr("FATAL ERROR: pthread_setspecific() failed in %s with error %d %s\n",
+					__func__, pter, strerror(pter));
+			NULLFREE(buffer);
+			exit(1);
+		}
+	}
+
+	char *text = buffer->text[buffer->slot];
+	buffer->slot = (buffer->slot + 1) % CS_INET_NTOA_SLOT_COUNT;
+	return text;
+}
+
 char *cs_inet_ntoa(IN_ADDR_T addr)
 {
+	char *buff = cs_inet_ntoa_get_buffer();
+	buff[0] = '\0';
+
 #ifdef IPV6SUPPORT
-	static char buff[INET6_ADDRSTRLEN];
 	if(IN6_IS_ADDR_V4MAPPED(&addr) || IN6_IS_ADDR_V4COMPAT(&addr))
 	{
-		snprintf(buff, sizeof(buff), "%d.%d.%d.%d",
+		snprintf(buff, INET6_ADDRSTRLEN, "%d.%d.%d.%d",
 				 addr.s6_addr[12], addr.s6_addr[13], addr.s6_addr[14], addr.s6_addr[15]);
 	}
 	else
 	{
-		inet_ntop(AF_INET6, &(addr.s6_addr), buff, INET6_ADDRSTRLEN);
+		if(!inet_ntop(AF_INET6, &(addr.s6_addr), buff, INET6_ADDRSTRLEN))
+			{ return buff; }
 	}
 	return buff;
 #else
 	struct in_addr in;
 	in.s_addr = addr;
-	return (char *)inet_ntoa(in);
+	if(!inet_ntop(AF_INET, &in, buff, INET6_ADDRSTRLEN))
+		{ return buff; }
+	return buff;
 #endif
 }
 
@@ -74,13 +150,20 @@ void cs_inet_addr(char *txt, IN_ADDR_T *out)
 void cs_resolve(const char *hostname, IN_ADDR_T *ip, struct SOCKADDR *sock, socklen_t *sa_len)
 {
 #ifdef IPV6SUPPORT
-	cs_getIPv6fromHost(hostname, ip, sock, sa_len);
+	cs_getIPv6fromHost(hostname, ip, sock, sa_len, 0);
 #else
 	*ip = cs_getIPfromHost(hostname);
 	if(sa_len)
 		{ *sa_len = sizeof(*sock); }
 #endif
 }
+
+#ifdef IPV6SUPPORT
+void cs_resolve_v4(const char *hostname, IN_ADDR_T *ip, struct SOCKADDR *sock, socklen_t *sa_len)
+{
+	cs_getIPv6fromHost(hostname, ip, sock, sa_len, 1);
+}
+#endif
 
 #ifdef IPV6SUPPORT
 int32_t cs_in6addr_equal(struct in6_addr *a1, struct in6_addr *a2)
@@ -174,53 +257,16 @@ int32_t check_ip(struct s_ip *ip, IN_ADDR_T n)
 	return ok;
 }
 
-/* Returns the ip from the given hostname. If gethostbyname is configured in the config file, a lock
-	will be held until the ip has been resolved. */
+/* Returns the ip from the given hostname. */
 uint32_t cs_getIPfromHost(const char *hostname)
 {
 	uint32_t result = 0;
-	// Resolve with gethostbyname:
-	if(cfg.resolve_gethostbyname)
-	{
-		cs_writelock(__func__, &gethostbyname_lock);
-		struct hostent *rht = gethostbyname(hostname);
-		if(!rht)
-			{ cs_log("can't resolve %s", hostname); }
-		else
-			{ result = ((struct in_addr *)rht->h_addr)->s_addr; }
-		cs_writeunlock(__func__, &gethostbyname_lock);
-	}
-	else // Resolve with getaddrinfo:
-	{
-		struct addrinfo hints, *res = NULL;
-		memset(&hints, 0, sizeof(hints));
-		hints.ai_socktype = SOCK_STREAM;
-		hints.ai_family = AF_INET;
-		hints.ai_protocol = IPPROTO_TCP;
-
-		int32_t err = getaddrinfo(hostname, NULL, &hints, &res);
-		if(err != 0 || !res || !res->ai_addr)
-		{
-			cs_log("can't resolve %s, error: %s", hostname, err ? gai_strerror(err) : "unknown");
-		}
-		else
-		{
-			result = ((struct sockaddr_in *)(res->ai_addr))->sin_addr.s_addr;
-		}
-		if(res) { freeaddrinfo(res); }
-	}
-	return result;
-}
-
-#ifdef IPV6SUPPORT
-void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sockaddr_storage *sa, socklen_t *sa_len)
-{
-	uint32_t ipv4addr = 0;
 	struct addrinfo hints, *res = NULL;
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_family = AF_UNSPEC;
+	hints.ai_family = AF_INET;
 	hints.ai_protocol = IPPROTO_TCP;
+
 	int32_t err = getaddrinfo(hostname, NULL, &hints, &res);
 	if(err != 0 || !res || !res->ai_addr)
 	{
@@ -228,163 +274,373 @@ void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sock
 	}
 	else
 	{
-		ipv4addr = ((struct sockaddr_in *)(res->ai_addr))->sin_addr.s_addr;
-		if(res->ai_family == AF_INET)
-			{ cs_in6addr_ipv4map(addr, ipv4addr); }
-		else
-			{ IP_ASSIGN(*addr, SIN_GET_ADDR(*res->ai_addr)); }
-		if(sa)
-			{ memcpy(sa, res->ai_addr, res->ai_addrlen); }
-		if(sa_len)
-			{ *sa_len = res->ai_addrlen; }
+		result = ((struct sockaddr_in *)(res->ai_addr))->sin_addr.s_addr;
 	}
+	if(res) { freeaddrinfo(res); }
+	return result;
+}
+
+#ifdef IPV6SUPPORT
+void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sockaddr_storage *sa, socklen_t *sa_len, uint8_t forceV4)
+{
+	cs_resolve_rr(hostname, NULL, RESOLVE_KEEP | (forceV4 ? RESOLVE_IPV4ONLY : 0), addr, sa, sa_len);
+}
+#endif
+
+#define RESOLVE_MAX_ADDR 16   // addresses used per host name
+#define RESOLVE_CACHE_SIZE 32 // host names whose last known addresses are remembered
+#ifndef RESOLVE_KEEP_SECONDS
+#define RESOLVE_KEEP_SECONDS 3600 // how long the last known addresses stay valid after they were resolved or in use
+#endif
+
+struct resolved_addr
+{
+	IN_ADDR_T ip; // with IPv6 support, IPv4 addresses are stored v4-mapped
+#ifdef IPV6SUPPORT
+	uint32_t scope_id;
+#endif
+};
+
+struct resolved_host
+{
+	char name[128];
+	time_t used; // when the addresses were resolved or in use last, see cs_resolve_used()
+	int32_t n;
+	struct resolved_addr addr[RESOLVE_MAX_ADDR];
+};
+
+static struct resolved_host resolve_cache[RESOLVE_CACHE_SIZE];
+static int32_t resolve_cache_next;
+static pthread_mutex_t resolve_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool resolved_is_ipv4(struct resolved_addr *a)
+{
+#ifdef IPV6SUPPORT
+	return IN6_IS_ADDR_V4MAPPED(&a->ip);
+#else
+	(void)a;
+	return true;
+#endif
+}
+
+// Order of the addresses of a host name: IPv6 first, then IPv4, each sorted by address
+static int32_t resolved_cmp(struct resolved_addr *a, struct resolved_addr *b)
+{
+	if(resolved_is_ipv4(a) != resolved_is_ipv4(b))
+		{ return resolved_is_ipv4(a) ? 1 : -1; }
+
+	return memcmp(&a->ip, &b->ip, sizeof(a->ip));
+}
+
+// Returns the remembered addresses of hostname, call with resolve_cache_lock held
+static struct resolved_host *resolved_find(const char *hostname)
+{
+	int32_t i;
+	for(i = 0; i < RESOLVE_CACHE_SIZE; i++)
+	{
+		if(resolve_cache[i].n && streq(resolve_cache[i].name, hostname))
+			{ return &resolve_cache[i]; }
+	}
+	return NULL;
+}
+
+/*
+ * The last known addresses of hostname are in use right now, e.g. by a client that is
+ * connected from one of them. They stay valid for RESOLVE_KEEP_SECONDS from now on.
+ */
+void cs_resolve_used(const char *hostname)
+{
+	SAFE_MUTEX_LOCK(&resolve_cache_lock);
+	struct resolved_host *host = resolved_find(hostname);
+	if(host)
+		{ host->used = time(NULL); }
+	SAFE_MUTEX_UNLOCK(&resolve_cache_lock);
+}
+
+/*
+ * Fills list with the addresses of hostname in a fixed order, whatever order the resolver
+ * returns them in: IPv6 first, then IPv4, each sorted by address.
+ * If the name can't be resolved, the addresses it had when it could be resolved last are
+ * used, as long as they were resolved or in use within the last RESOLVE_KEEP_SECONDS.
+ * With keep set, they are used however old they are.
+ * Returns the number of addresses.
+ */
+static int32_t cs_resolve_all(const char *hostname, struct resolved_addr *list, bool keep)
+{
+	struct addrinfo hints, *res = NULL, *ai;
+	struct resolved_host *host;
+	struct resolved_addr addr;
+	const char *note = "";
+	int32_t i, n = 0;
+
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_protocol = IPPROTO_TCP;
+#ifdef IPV6SUPPORT
+	hints.ai_family = AF_UNSPEC;
+#else
+	hints.ai_family = AF_INET;
+#endif
+
+	int32_t err = getaddrinfo(hostname, NULL, &hints, &res);
+	if(err != 0)
+		{ res = NULL; }
+
+	for(ai = res; ai && n < RESOLVE_MAX_ADDR; ai = ai->ai_next)
+	{
+		if(!ai->ai_addr)
+			{ continue; }
+
+		memset(&addr, 0, sizeof(addr));
+		if(ai->ai_family == AF_INET)
+		{
+#ifdef IPV6SUPPORT
+			cs_in6addr_ipv4map(&addr.ip, ((struct sockaddr_in *)(ai->ai_addr))->sin_addr.s_addr);
+#else
+			addr.ip = ((struct sockaddr_in *)(ai->ai_addr))->sin_addr.s_addr;
+#endif
+		}
+#ifdef IPV6SUPPORT
+		else if(ai->ai_family == AF_INET6)
+		{
+			IP_ASSIGN(addr.ip, SIN_GET_ADDR(*ai->ai_addr));
+			addr.scope_id = ((struct sockaddr_in6 *)(ai->ai_addr))->sin6_scope_id;
+		}
+#endif
+		else
+			{ continue; }
+
+		for(i = 0; i < n && resolved_cmp(&addr, &list[i]) > 0; i++) { } // sorted insert
+
+		if(i < n && resolved_cmp(&addr, &list[i]) == 0)
+			{ continue; } // already in the list
+
+		memmove(&list[i + 1], &list[i], (n - i) * sizeof(list[0]));
+		list[i] = addr;
+		n++;
+	}
+
 	if(res)
 		{ freeaddrinfo(res); }
+
+	SAFE_MUTEX_LOCK(&resolve_cache_lock);
+	host = resolved_find(hostname);
+	if(n && cs_strlen(hostname) < sizeof(host->name)) // remember the addresses
+	{
+		if(!host)
+		{
+			host = &resolve_cache[resolve_cache_next];
+			resolve_cache_next = (resolve_cache_next + 1) % RESOLVE_CACHE_SIZE;
+			cs_strncpy(host->name, hostname, sizeof(host->name));
+		}
+		host->n = n;
+		host->used = time(NULL);
+		memcpy(host->addr, list, n * sizeof(list[0]));
+	}
+	else if(!n && host && (keep || llabs(time(NULL) - host->used) <= RESOLVE_KEEP_SECONDS))
+	{
+		n = host->n; // use the last known addresses
+		memcpy(list, host->addr, n * sizeof(list[0]));
+		note = " - using the last known result";
+	}
+	else if(!n && host)
+		{ note = " - the last known result is too old"; }
+	SAFE_MUTEX_UNLOCK(&resolve_cache_lock);
+
+	if(err != 0 || !n)
+		{ cs_log("can't resolve %s, error: %s%s", hostname, err ? gai_strerror(err) : "unknown", note); }
+
+	return n;
+}
+
+/*
+ * Resolves hostname and returns one of its addresses in ip (and in sa/sa_len if given).
+ * A host name can have several addresses, see cs_resolve_all() for their order:
+ *   cur is NULL or not (or no longer) an address of the host: the first address is returned
+ *   cur is an address of the host: this address is returned again or, with RESOLVE_NEXT,
+ *                                  the address following it (round robin)
+ * flags: RESOLVE_NEXT, RESOLVE_IPV4ONLY (limits the addresses to IPv4) and RESOLVE_KEEP
+ *        (no age limit for the last known addresses if the name can't be resolved)
+ * Returns the position (1 = first) of the returned address or 0 if hostname can't be
+ * resolved and there are no last known addresses to use instead. ip, sa and sa_len are
+ * left untouched in that case.
+ */
+int32_t cs_resolve_rr(const char *hostname, IN_ADDR_T *cur, int32_t flags, IN_ADDR_T *ip, struct SOCKADDR *sa, socklen_t *sa_len)
+{
+	struct resolved_addr list[RESOLVE_MAX_ADDR];
+	int32_t i, n, pos = 0;
+
+	n = cs_resolve_all(hostname, list, flags & RESOLVE_KEEP);
+
+	if(flags & RESOLVE_IPV4ONLY) // IPv4 addresses are at the end of the list
+	{
+		for(i = 0; i < n && !resolved_is_ipv4(&list[i]); i++) { }
+		n -= i;
+		memmove(&list[0], &list[i], n * sizeof(list[0]));
+	}
+
+	if(!n)
+		{ return 0; }
+
+	for(i = 0; cur && i < n; i++)
+	{
+		if(IP_EQUAL(list[i].ip, *cur))
+		{
+			pos = (flags & RESOLVE_NEXT) ? (i + 1) % n : i;
+			break;
+		}
+	}
+
+	IP_ASSIGN(*ip, list[pos].ip);
+#ifdef IPV6SUPPORT
+	struct sockaddr_storage ss;
+	socklen_t len;
+	memset(&ss, 0, sizeof(ss));
+	if(resolved_is_ipv4(&list[pos]))
+	{
+		struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+		sin->sin_family = AF_INET;
+		memcpy(&sin->sin_addr, &list[pos].ip.s6_addr[12], sizeof(sin->sin_addr));
+		len = sizeof(*sin);
+	}
+	else
+	{
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+		sin6->sin6_family = AF_INET6;
+		sin6->sin6_addr = list[pos].ip;
+		sin6->sin6_scope_id = list[pos].scope_id;
+		len = sizeof(*sin6);
+	}
+	if(sa)
+		{ memcpy(sa, &ss, len); }
+	if(sa_len)
+		{ *sa_len = len; }
+#else
+	if(sa_len)
+		{ *sa_len = sizeof(*sa); }
+#endif
+
+	return pos + 1;
+}
+
+#if defined(IPV6SUPPORT) && defined(__linux__) && !defined(IPV6_V6ONLY)
+// azbox toolchain do not have this define
+#define IPV6_V6ONLY 26
+#endif
+
+#if defined(IP_TOS) || (defined(IPV6SUPPORT) && defined(IPV6_TCLASS))
+static int get_socket_family(int fd)
+{
+#ifdef SO_DOMAIN
+	int family = AF_UNSPEC;
+	socklen_t length = sizeof(family);
+	if(getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &length) == 0)
+		{ return family; }
+#endif
+	struct sockaddr_storage ss;
+	socklen_t ss_len = sizeof(ss);
+	memset(&ss, 0, sizeof(ss));
+	if(getsockname(fd, (struct sockaddr *)&ss, &ss_len) == 0)
+		{ return ss.ss_family; }
+	return AF_UNSPEC;
 }
 #endif
 
 int set_socket_priority(int fd, int priority)
 {
-#if defined(IP_TOS) || defined(SO_PRIORITY)
-	if (priority == 0) { return -1; } // default value, therefore leave it untouched (IPP=0; DSCP=CS0)
+#if defined(IP_TOS) || (defined(IPV6SUPPORT) && defined(IPV6_TCLASS)) || defined(SO_PRIORITY)
+	static const struct
+	{
+		int cos;
+		int tos;
+	} netprio_map[] =
+	{
+		{ 1, 0x20 }, //  1: IPP=1; DSCP=CS1
+		{ 1, 0x28 }, //  2: IPP=1; DSCP=AF11
+		{ 1, 0x30 }, //  3: IPP=1; DSCP=AF12
+		{ 1, 0x38 }, //  4: IPP=1; DSCP=AF13
+		{ 2, 0x40 }, //  5: IPP=2; DSCP=CS2
+		{ 2, 0x48 }, //  6: IPP=2; DSCP=AF21
+		{ 2, 0x50 }, //  7: IPP=2; DSCP=AF22
+		{ 2, 0x58 }, //  8: IPP=2; DSCP=AF23
+		{ 3, 0x60 }, //  9: IPP=3; DSCP=CS3
+		{ 3, 0x68 }, // 10: IPP=3; DSCP=AF31
+		{ 3, 0x70 }, // 11: IPP=3; DSCP=AF32
+		{ 3, 0x78 }, // 12: IPP=3; DSCP=AF33
+		{ 4, 0x80 }, // 13: IPP=4; DSCP=CS4
+		{ 4, 0x88 }, // 14: IPP=4; DSCP=AF41
+		{ 4, 0x90 }, // 15: IPP=4; DSCP=AF42
+		{ 4, 0x98 }, // 16: IPP=4; DSCP=AF43
+		{ 5, 0xa0 }, // 17: IPP=5; DSCP=CS5
+		{ 5, 0xb8 }, // 18: IPP=5; DSCP=EF
+		{ 6, 0xc0 }, // 19: IPP=6; DSCP=CS6
+		{ 7, 0xe0 }, // 20: IPP=7; DSCP=CS7
+	};
+
+	if(priority < 1 || priority > (int)ARRAY_SIZE(netprio_map))
+		{ return -1; } // 0 (default) or out-of-range: leave untouched (IPP=0; DSCP=CS0)
 
 	int ret = 0;
-	int cos __attribute__ ((unused)) = 0;
-	int tos __attribute__ ((unused)) = 0x00;
+	int cos __attribute__ ((unused)) = netprio_map[priority - 1].cos;
+	int tos __attribute__ ((unused)) = netprio_map[priority - 1].tos;
 
-	switch(priority)
-	{
-		case 1: // IPP=1; DSCP=CS1
-			cos = 1;
-			tos = 0x20;
-			break;
-
-		case 2: // IPP=1; DSCP=AF11
-			cos = 1;
-			tos = 0x28;
-			break;
-
-		case 3: // IPP=1; DSCP=AF12
-			cos = 1;
-			tos = 0x30;
-			break;
-
-		case 4: // IPP=1; DSCP=AF13
-			cos = 1;
-			tos = 0x38;
-			break;
-
-		case 5: // IPP=2; DSCP=CS2
-			cos = 2;
-			tos = 0x40;
-			break;
-
-		case 6: // IPP=2; DSCP=AF21
-			cos = 2;
-			tos = 0x48;
-			break;
-
-		case 7: // IPP=2; DSCP=AF22
-			cos = 2;
-			tos = 0x50;
-			break;
-
-		case 8: // IPP=2; DSCP=AF23
-			cos = 2;
-			tos = 0x58;
-			break;
-
-		case 9: // IPP=3; DSCP=CS3
-			cos = 3;
-			tos = 0x60;
-			break;
-
-		case 10: // IPP=3; DSCP=AF31
-			cos = 3;
-			tos = 0x68;
-			break;
-
-		case 11: // IPP=3; DSCP=AF32
-			cos = 3;
-			tos = 0x70;
-			break;
-
-		case 12: // IPP=3; DSCP=AF33
-			cos = 3;
-			tos = 0x78;
-			break;
-
-		case 13: // IPP=4; DSCP=CS4
-			cos = 4;
-			tos = 0x80;
-			break;
-
-		case 14: // IPP=4; DSCP=AF41
-			cos = 4;
-			tos = 0x88;
-			break;
-
-		case 15: // IPP=4; DSCP=AF42
-			cos = 4;
-			tos = 0x90;
-			break;
-
-		case 16: // IPP=4; DSCP=AF43
-			cos = 4;
-			tos = 0x98;
-			break;
-
-		case 17: // IPP=5; DSCP=CS5
-			cos = 5;
-			tos = 0xa0;
-			break;
-
-		case 18: // IPP=5; DSCP=EF
-			cos = 5;
-			tos = 0xb8;
-			break;
-
-		case 19: // IPP=6; DSCP=CS6
-			cos = 6;
-			tos = 0xc0;
-			break;
-
-		case 20: // IPP=7; DSCP=CS7
-			cos = 7;
-			tos = 0xe0;
-			break;
-	}
-
-#ifdef IP_TOS
-	if (setsockopt(fd, IPPROTO_IP, IP_TOS, (void *)&tos, sizeof(tos)) < 0)
-	{
-		cs_log("Setting IP_TOS failed, errno=%d, %s", errno, strerror(errno));
-	}
-	else
-	{
-		ret = ret ^ 0x01;
-	}
+#if defined(IP_TOS) || (defined(IPV6SUPPORT) && defined(IPV6_TCLASS))
+	int family = get_socket_family(fd);
+#endif
 
 #if defined(IPV6SUPPORT) && defined(IPV6_TCLASS)
-	if (setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, (void *)&tos, sizeof(tos)) < 0)
+	if(family == AF_INET6)
 	{
-		cs_log("Setting IPV6_TCLASS failed, errno=%d, %s", errno, strerror(errno));
+		if(setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, (void *)&tos, sizeof(tos)) < 0)
+		{
+			cs_log("Setting IPV6_TCLASS failed, errno=%d, %s", errno, strerror(errno));
+		}
+		else
+		{
+			ret |= 0x02;
+		}
 	}
-	else
+#endif
+
+#ifdef IP_TOS
+	if(family == AF_INET || family == AF_UNSPEC)
 	{
-		ret = ret ^ 0x02;
+		if(setsockopt(fd, IPPROTO_IP, IP_TOS, (void *)&tos, sizeof(tos)) < 0)
+		{
+			cs_log("Setting IP_TOS failed, errno=%d, %s", errno, strerror(errno));
+		}
+		else
+		{
+			ret |= 0x01;
+		}
+	}
+#ifdef IPV6SUPPORT
+	else if(family == AF_INET6)
+	{
+		// On Linux dual-stack sockets (IPV6_V6ONLY=0), IP_TOS applies to IPv4-mapped traffic;
+		// on BSD/macOS/Windows, IP_TOS on AF_INET6 is unsupported and returns an error.
+		int v6only = 1;
+#ifdef IPV6_V6ONLY
+		socklen_t v6only_len = sizeof(v6only);
+		if(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &v6only_len) != 0)
+			{ v6only = 1; }
+#endif
+		if(!v6only && setsockopt(fd, IPPROTO_IP, IP_TOS, (void *)&tos, sizeof(tos)) == 0)
+		{
+			ret |= 0x01;
+		}
 	}
 #endif
 #endif
 
 #ifdef SO_PRIORITY
-	if (setsockopt(fd, SOL_SOCKET, SO_PRIORITY, (void *)&cos, sizeof(cos)) < 0)
+	if(setsockopt(fd, SOL_SOCKET, SO_PRIORITY, (void *)&cos, sizeof(cos)) < 0)
 	{
-		cs_log("Setting SO_PRIORITY failed, errno=%d, %s", errno, strerror(errno));
+		cs_log("Setting SO_PRIORITY=%d failed, errno=%d, %s", cos, errno, strerror(errno));
 	}
 	else
 	{
-		ret = ret ^ 0x04;
+		ret |= 0x04;
 	}
 #endif
 
@@ -449,7 +705,10 @@ void setTCPTimeouts(int32_t sock)
 	}
 
 #if defined(TCP_USER_TIMEOUT)
-	int timeout = 60000; // RFC 5482 user timeout in milliseconds
+	// RFC 5482 user timeout in milliseconds: a connection whose peer does not acknowledge anything
+	// for this long is closed. This is also what ends a connection after its keepalive packets stay
+	// unanswered, so it decides how fast a reader notices a dead line and can move on.
+	int timeout = 20000;
 	setsockopt(sock, SOL_TCP, TCP_USER_TIMEOUT, (char *) &timeout, sizeof(timeout));
 #endif
 }
@@ -675,10 +934,53 @@ void set_so_reuseport(int fd) {
 #endif
 }
 
+/*
+ * Lets an IPv6 socket handle IPv4 as well, as v4-mapped addresses, which is what oscam uses
+ * for IPv4 when it is built with IPv6 support. That is the default on Linux, but not on
+ * Windows or the BSDs: there a socket that doesn't ask for it only speaks IPv6.
+ * Returns 0 on success (or if there is nothing to do) and -1 on error, with errno set.
+ */
+int32_t set_socket_dualstack(int32_t fd)
+{
+#if defined(IPV6SUPPORT) && defined(IPV6_V6ONLY)
+	int32_t val = 0;
+	return setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&val, sizeof(val));
+#else
+	(void)fd;
+	return 0;
+#endif
+}
+
+int32_t bind_with_wait(int32_t fd, const struct sockaddr *addr, socklen_t addrlen, const char *desc)
+{
+	int32_t remaining = (cfg.bindwait > 0) ? cfg.bindwait : 0;
+	while(!exit_oscam)
+	{
+		if(bind(fd, addr, addrlen) == 0)
+			{ return 0; }
+
+		int bind_errno = errno;
+		if(bind_errno == EACCES || bind_errno == EINVAL || bind_errno == EAFNOSUPPORT || remaining <= 0)
+		{
+			cs_log("%s: Bind request failed (errno=%d: %s), giving up", desc, bind_errno, strerror(bind_errno));
+			errno = bind_errno;
+			return -1;
+		}
+		cs_log("%s: Bind request failed (%s), waiting another %d second%s",
+				desc, strerror(bind_errno), remaining, remaining == 1 ? "" : "s");
+		remaining--;
+		int32_t ms;
+		for(ms = 0; ms < 1000 && !exit_oscam; ms += 100)
+			{ cs_sleepms(100); }
+	}
+	errno = EINTR;
+	return -1;
+}
+
 int32_t start_listener(struct s_module *module, struct s_port *port)
 {
-	int32_t ov = 1, timeout, is_udp, i;
-	char ptxt[2][45];
+	int32_t ov = 1, is_udp, i;
+	char ptxt[2][64];
 	struct SOCKADDR sad; // structure to hold server's address
 	socklen_t sad_len;
 
@@ -713,7 +1015,6 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 	}
 #endif
 
-	timeout = cfg.bindwait;
 	port->fd = 0;
 
 	if(port->s_port > 0) // test for illegal value
@@ -731,29 +1032,29 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 
 	if((port->fd = socket(DEFAULT_AF, s_type, s_proto)) < 0)
 	{
-		cs_log("%s: Cannot create socket (errno=%d: %s)", module->desc, errno, strerror(errno));
+		cs_log("%s: Cannot create IPv6 socket (errno=%d: %s)", module->desc, errno, strerror(errno));
 #ifdef IPV6SUPPORT
+		SIN_GET_FAMILY(sad) = AF_INET;
+		sad_len = sizeof(struct sockaddr_in);
 		cs_log("%s: Trying fallback to IPv4", module->desc);
 		if((port->fd = socket(AF_INET, s_type, s_proto)) < 0)
 		{
-			cs_log("%s: Cannot create socket (errno=%d: %s)", module->desc, errno, strerror(errno));
+			cs_log("%s: Cannot create IPv4 socket (errno=%d: %s)", module->desc, errno, strerror(errno));
 			return 0;
 		}
 #else
 		return 0;
 #endif
 	}
-
-#ifdef IPV6SUPPORT
-	// azbox toolchain do not have this define
-#ifndef IPV6_V6ONLY
-#define IPV6_V6ONLY 26
-#endif
-	// set the server socket option to listen on IPv4 and IPv6 simultaneously
-	int val = 0;
-	if(setsockopt(port->fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&val, sizeof(val)) < 0)
+#if defined(IPV6SUPPORT) && defined(IPV6_V6ONLY)
+	else
 	{
-		cs_log("%s: setsockopt(IPV6_V6ONLY) failed (errno=%d: %s)", module->desc, errno, strerror(errno));
+		// set the server socket option to listen on IPv4 and IPv6 simultaneously
+		int val = 0;
+		if(setsockopt(port->fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&val, sizeof(val)) < 0)
+		{
+			cs_log("%s: setsockopt(IPV6_V6ONLY) failed (errno=%d: %s)", module->desc, errno, strerror(errno));
+		}
 	}
 #endif
 
@@ -769,8 +1070,16 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 	set_so_reuseport(port->fd);
 
 	int prio_ret = set_socket_priority(port->fd, cfg.netprio);
-	if (prio_ret > -1) {
-		snprintf(ptxt[1], sizeof(ptxt[1]), ", prio=%d [%s%s%s ]", cfg.netprio, prio_ret&0x04 ? " SO_PRIORITY" : "", prio_ret&0x01 ? " IP_TOS" : "", prio_ret&0x02 ? " IPV6_TCLASS" : "");
+	if(prio_ret > 0)
+	{
+		snprintf(ptxt[1], sizeof(ptxt[1]), ", prio=%u [%s%s%s ]", cfg.netprio,
+				(prio_ret & 0x04) ? " SO_PRIORITY" : "",
+				(prio_ret & 0x01) ? " IP_TOS" : "",
+				(prio_ret & 0x02) ? " IPV6_TCLASS" : "");
+	}
+	else if(prio_ret == 0)
+	{
+		snprintf(ptxt[1], sizeof(ptxt[1]), ", prio=%u [ failed ]", cfg.netprio);
 	}
 
 	if(!is_udp)
@@ -779,28 +1088,11 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 		setsockopt(port->fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&keep_alive, sizeof(keep_alive));
 	}
 
-	while(timeout-- && !exit_oscam)
+	if(bind_with_wait(port->fd, (struct sockaddr *)&sad, sad_len, module->desc) < 0)
 	{
-		if(bind(port->fd, (struct sockaddr *)&sad, sad_len) < 0)
-		{
-			if(timeout)
-			{
-				cs_log("%s: Bind request failed (%s), waiting another %d seconds",
-						module->desc, strerror(errno), timeout);
-				cs_sleepms(1000);
-			}
-			else
-			{
-				cs_log("%s: Bind request failed (%s), giving up", module->desc, strerror(errno));
-				close(port->fd);
-				port->fd = 0;
-				return 0;
-			}
-		}
-		else
-		{
-			timeout = 0;
-		}
+		close(port->fd);
+		port->fd = 0;
+		return 0;
 	}
 
 	if(!is_udp)

@@ -2,7 +2,7 @@
 ##TPLMENU##
 ##TPLMESSAGE##
 <script>
-  var isV13V14V15 = ("##CAID##" == "098D" || "##CAID##" == "098C" || "##CAID##" == "09C4");
+  var isV14V15 = ("##CAID##" == "098D" || "##CAID##" == "098C");
 
   $(document).ready(function() {
 
@@ -58,13 +58,13 @@
 	<DIV ID="subnav">
 		<UL ID="nav"></UL>
 	</DIV>
-	<form action="emm_running.html" method="get"><input type="hidden" name="label" value="##READER##">
+	<form action="emm_running.html" method="post"><input type="hidden" name="label" value="##READER##">
 		<TABLE CLASS="writeemm">
 			<TR><TH COLSPAN="2">Selected reader: ##READER##</TH></TR>
 			<TR><TD>CAID:</TD><TD><input name="emmcaid" class="short" type="text" maxlength="4" value="##CAID##" ##READONLY##></TD></TR>
 			<TR><TD>Single EMM to write:</TD><TD><textarea name="ep" id="singleemm" rows="6" maxlength="1024"></textarea></TD></TR>
 			<TR><TD>File path with EMM's:</TD><TD><input name="emmfile" type="text" maxlength="256"></TD></TR>
-			<TR><TD COLSPAN="2" CLASS="centered"><input name="action" type="submit" value="Launch" onclick="return confirm('Write EMM really to Reader ##READER## ?')" title="Write EMM to Reader ##READER##" ##BTNDISABLED##></TD></TR>
+			<TR><TD COLSPAN="2" CLASS="centered"><input name="action" type="submit" value="Launch" data-confirm="Write EMM really to Reader ##READER## ?" title="Write EMM to Reader ##READER##" ##BTNDISABLED##></TD></TR>
 			<TR CLASS="configfirstrow"><TD></TD><TD></TD></TR>
 		</TABLE>
 		<DIV CLASS="extract">

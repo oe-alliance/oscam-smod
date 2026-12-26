@@ -14,6 +14,7 @@
 #include "module-cccam.h"
 #include "module-cccam-data.h"
 #include "module-cccshare.h"
+#include "module-gbox.h"
 #include "oscam-time.h"
 
 extern CS_MUTEX_LOCK system_lock;
@@ -111,8 +112,9 @@ void *work_thread(void *ptr)
 	struct pollfd pfd[1];
 
 	SAFE_SETSPECIFIC(getclient, cl);
+	SAFE_MUTEX_LOCK(&cl->thread_lock);
 	cl->thread = pthread_self();
-	cl->thread_active = 1;
+	SAFE_MUTEX_UNLOCK(&cl->thread_lock);
 
 	set_work_thread_name(data);
 
@@ -123,30 +125,50 @@ void *work_thread(void *ptr)
 
 	uint8_t *mbuf;
 	if(!cs_malloc(&mbuf, bufsize))
-		{ return NULL; }
+	{
+		SAFE_MUTEX_LOCK(&cl->thread_lock);
+		cl->kill = 1;
+		cl->work_mbuf = NULL;
+		cl->thread_active = 0;
+		SAFE_MUTEX_UNLOCK(&cl->thread_lock);
+		bool uninit_reader = (data && data->action == ACTION_READER_INIT && reader);
+		__free_job_data(cl, data);
+		if(uninit_reader)
+		{
+			cl->reader = NULL;
+			reader_cleanup_abort_init(reader, cl);
+		}
+		free_client(cl);
+		pthread_exit(NULL);
+		return NULL;
+	}
 
+	SAFE_MUTEX_LOCK(&cl->thread_lock);
 	cl->work_mbuf = mbuf; // Track locally allocated data, because some callback may call cs_exit/cs_disconect_client/pthread_exit and then mbuf would be leaked
-	int32_t n = 0, rc = 0, i, idx, s;
+	SAFE_MUTEX_UNLOCK(&cl->thread_lock);
+	int32_t n = 0, rc = 0, i, idx, s, dblvl;
+	(void)dblvl;
 	uint8_t dcw[16];
 	int8_t restart_reader = 0;
 
-	while(cl->thread_active)
+	while(1)
 	{
 		cs_ftime(&start); // register start time
 
-		while(cl->thread_active)
+		while(1)
 		{
 			if(!cl || cl->kill || !is_valid_client(cl))
 			{
 				SAFE_MUTEX_LOCK(&cl->thread_lock);
+				cl->work_mbuf = NULL; // Prevent free_client from freeing mbuf (->work_mbuf)
 				cl->thread_active = 0;
 				SAFE_MUTEX_UNLOCK(&cl->thread_lock);
 				cs_log_dbg(D_TRACE, "ending thread (kill)");
+				uint64_t restart_id = (restart_reader && reader) ? reader_cleanup_get_id(reader) : 0;
 				__free_job_data(cl, data);
-				cl->work_mbuf = NULL; // Prevent free_client from freeing mbuf (->work_mbuf)
 				free_client(cl);
-				if(restart_reader)
-					{ restart_cardreader(reader, 0); }
+				if(restart_id)
+					{ restart_cardreader_by_id(restart_id); }
 				NULLFREE(mbuf);
 				pthread_exit(NULL);
 				return NULL;
@@ -235,7 +257,8 @@ void *work_thread(void *ptr)
 			struct timeb actualtime;
 			cs_ftime(&actualtime);
 			int64_t gone = comp_timeb(&actualtime, &data->time);
-			if(data != &tmp_data && gone > (int) cfg.ctimeout+1000)
+			// The initial GBox hello must survive slow reader initialization.
+			if(data != &tmp_data && data->action != ACTION_READER_GBOX_HELLO && gone > (int) cfg.ctimeout+1000)
 			{
 				cs_log_dbg(D_TRACE, "dropping client data for %s time %"PRId64" ms", username(cl), gone);
 				__free_job_data(cl, data);
@@ -301,17 +324,55 @@ void *work_thread(void *ptr)
 					reader_do_emm(reader, data->ptr);
 					break;
 
+				case ACTION_READER_SENDCMD:
+#ifdef READER_VIDEOGUARD
+					if (!reader)
+						{ break; }
+#ifdef WITH_DEBUG
+					dblvl = cs_dblevel;
+					cs_dblevel = dblvl | D_READER;
+#endif
+					rc = cardreader_do_rawcmd(reader, data->ptr);
+					cs_log_dbg(D_TRACE, "sendcmd rc: %i, csystem: %s", rc, reader->csystem->desc);
+					if(rc == -9)
+					{
+						CMD_PACKET *cp = data->ptr;
+						uint8_t response[MAX_CMD_SIZE];
+						memset(response, 0, sizeof(response));
+						uint16_t response_length[1] = { 0 };
+						rc = reader_cmd2icc(reader, cp->cmd, cp->cmdlen, response, response_length);
+						cs_log_dbg(D_TRACE, "sendcmd rc: %i, len: %i", rc, *response_length);
+						if (*response_length)
+						{
+							cs_log_dump_dbg(D_TRACE, response, *response_length, "sendcmd response:");
+						}
+					}
+#ifdef WITH_DEBUG
+					cs_dblevel = dblvl;
+#endif
+#endif
+					break;
+
 				case ACTION_READER_CARDINFO:
 					reader_do_card_info(reader);
 					break;
 
 				case ACTION_READER_POLL_STATUS:
+#ifdef READER_VIDEOGUARD
 					cardreader_poll_status(reader);
+#endif
 					break;
 
 				case ACTION_READER_INIT:
 					if(!cl->init_done)
-						{ reader_init(reader); }
+					{
+						if(reader_init(reader))
+							{ gbox_send_reader_hello(cl); }
+					}
+					break;
+
+				case ACTION_READER_GBOX_HELLO:
+					gbox_send_reader_hello(cl);
 					break;
 
 				case ACTION_READER_RESTART:
@@ -419,6 +480,7 @@ void *work_thread(void *ptr)
 					if(module->s_peer_idle)
 						{ module->s_peer_idle(cl); }
 					break;
+
 				case ACTION_CLIENT_HIDECARDS:
 				{
 #ifdef CS_ANTICASC
@@ -428,7 +490,6 @@ void *work_thread(void *ptr)
 						if(hidetime)
 						{
 							int32_t hide_count;
-
 							int32_t cardsize;
 							int32_t ii, uu=0;
 							LLIST **sharelist = get_and_lock_sharelist();
@@ -507,20 +568,19 @@ void *work_thread(void *ptr)
 
 		// Check for some race condition where while we ended, another thread added a job
 		SAFE_MUTEX_LOCK(&cl->thread_lock);
-		if(cl->joblist && ll_count(cl->joblist) > 0)
+		if((cl->joblist && ll_count(cl->joblist) > 0) || cl->kill)
 		{
 			SAFE_MUTEX_UNLOCK(&cl->thread_lock);
 			continue;
 		}
 		else
 		{
+			cl->work_mbuf = NULL; // Prevent free_client from freeing mbuf (->work_mbuf)
 			cl->thread_active = 0;
 			SAFE_MUTEX_UNLOCK(&cl->thread_lock);
 			break;
 		}
 	}
-	cl->thread_active = 0;
-	cl->work_mbuf = NULL; // Prevent free_client from freeing mbuf (->work_mbuf)
 	NULLFREE(mbuf);
 	pthread_exit(NULL);
 	return NULL;
@@ -564,7 +624,15 @@ int32_t add_job(struct s_client *cl, enum actions action, void *ptr, int32_t len
 	cs_ftime(&data->time);
 
 	SAFE_MUTEX_LOCK(&cl->thread_lock);
-	if(cl && !cl->kill && cl->thread_active)
+	if(cl->kill)
+	{
+		SAFE_MUTEX_UNLOCK(&cl->thread_lock);
+		if(len && ptr)
+			{ NULLFREE(ptr); }
+		NULLFREE(data);
+		return 0;
+	}
+	if(cl->thread_active)
 	{
 		if(!cl->joblist)
 			{ cl->joblist = ll_create("joblist"); }
@@ -590,15 +658,22 @@ int32_t add_job(struct s_client *cl, enum actions action, void *ptr, int32_t len
 					action > ACTION_CLIENT_FIRST ? "client" : "reader", action);
 	}
 
+	cl->thread_active = 1;
 	int32_t ret = start_thread("client work", work_thread, (void *)data, &cl->thread, 1, modify_stacksize);
 	if(ret)
 	{
+		cl->thread_active = 0;
 		cs_log("ERROR: can't create thread for %s (errno=%d %s)",
 				action > ACTION_CLIENT_FIRST ? "client" : "reader", ret, strerror(ret));
-		free_job_data(data);
+		/* Match early add_job() failure paths: free only the outer payload so callers
+		   (e.g. ACTION_ECM_ANSWER_CACHE) retain ownership of nested allocations. */
+		if(len && ptr)
+			{ NULLFREE(ptr); }
+		NULLFREE(data);
+		SAFE_MUTEX_UNLOCK(&cl->thread_lock);
+		return 0;
 	}
 
-	cl->thread_active = 1;
 	SAFE_MUTEX_UNLOCK(&cl->thread_lock);
 	return 1;
 }

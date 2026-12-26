@@ -1,8 +1,6 @@
 #include "globals.h"
 #include "oscam-time.h"
 
-static enum clock_type clock_type = CLOCK_TYPE_UNKNOWN;
-
 int64_t comp_timeb(struct timeb *tpa, struct timeb *tpb)
 {
 	return (int64_t)(((int64_t)(tpa->time - tpb->time) * 1000ull) + ((int64_t) tpa->millitm - (int64_t) tpb->millitm));
@@ -142,27 +140,13 @@ void cs_ftimeus(struct timeb *tp)
 void cs_sleepms(uint32_t msec)
 {
 	// does not interfere with signals like sleep and usleep do
-	struct timespec req_ts;
+	struct timespec req_ts, rem_ts;
 	req_ts.tv_sec = msec / 1000;
 	req_ts.tv_nsec = (msec % 1000) * 1000000L;
 	int32_t olderrno = errno; // Some OS (especially MacOSX) seem to set errno to ETIMEDOUT when sleeping
-	while (1)
+	while (nanosleep(&req_ts, &rem_ts) == -1 && errno == EINTR)
 	{
-		/* Sleep for the time specified in req_ts. If interrupted by a
-		signal, place the remaining time left to sleep back into req_ts. */
-		int rval = nanosleep (&req_ts, &req_ts);
-		if (rval == 0)
-		{
-			break; // Completed the entire sleep time; all done.
-		}
-		else if (errno == EINTR)
-		{
-			continue; // Interrupted by a signal. Try again.
-		}
-		else
-		{
-			break; // Some other error; bail out.
-		}
+		req_ts = rem_ts;
 	}
 	errno = olderrno;
 }
@@ -170,28 +154,13 @@ void cs_sleepms(uint32_t msec)
 void cs_sleepus(uint32_t usec)
 {
 	// does not interfere with signals like sleep and usleep do
-	struct timespec req_ts;
+	struct timespec req_ts, rem_ts;
 	req_ts.tv_sec = usec / 1000000;
 	req_ts.tv_nsec = (usec % 1000000) * 1000L;
 	int32_t olderrno = errno; // Some OS (especially MacOSX) seem to set errno to ETIMEDOUT when sleeping
-
-	while (1)
+	while (nanosleep(&req_ts, &rem_ts) == -1 && errno == EINTR)
 	{
-		/* Sleep for the time specified in req_ts. If interrupted by a
-		signal, place the remaining time left to sleep back into req_ts. */
-		int rval = nanosleep (&req_ts, &req_ts);
-		if (rval == 0)
-		{
-			break; // Completed the entire sleep time; all done.
-		}
-		else if (errno == EINTR)
-		{
-			continue; // Interrupted by a signal. Try again.
-		}
-		else
-		{
-			break; // Some other error; bail out.
-		}
+		req_ts = rem_ts;
 	}
 	errno = olderrno;
 }
@@ -241,43 +210,10 @@ int64_t add_ms_to_timeb_diff(struct timeb *tb, int32_t ms)
 	return comp_timeb(tb, &tb_now);
 }
 
-#if defined(__UCLIBC__)
-#define __UCLIBC_VER (__UCLIBC_MAJOR__ * 10000 + __UCLIBC_MINOR__ * 100 + __UCLIBC_SUBLEVEL__)
-#else
-#define __UCLIBC_VER 999999
-#endif
-
-#if defined(__GLIBC__)
-#define __GLIBCVER (__GLIBC__ * 100 + __GLIBC_MINOR__)
-#else
-#define __GLIBCVER 9999
-#endif
-
-#if defined(HAVE_pthread_condattr_setclock)
-// UCLIBC 0.9.31 does not have pthread_condattr_setclock
-#if __UCLIBC_VER < 932
-#undef HAVE_pthread_condattr_setclock
-#endif
-// glibc 2.3.6 in ppc old toolchain do not have pthread_condattr_setclock
-#if __GLIBCVER < 204
-#undef HAVE_pthread_condattr_setclock
-#endif
-// android's libc not have pthread_condattr_setclock
-#if __BIONIC__
-#undef HAVE_pthread_condattr_setclock
-#endif
-#endif
-
 void __cs_pthread_cond_init(const char *n, pthread_cond_t *cond)
 {
 	pthread_condattr_t attr;
 	SAFE_CONDATTR_INIT_R(&attr, n); // init condattr with defaults
-#if 0
-#if defined(HAVE_pthread_condattr_setclock)
-	enum clock_type ctype = cs_getclocktype();
-	SAFE_CONDATTR_SETCLOCK_R(&attr, (ctype == CLOCK_TYPE_MONOTONIC) ? CLOCK_MONOTONIC : CLOCK_REALTIME, n);
-#endif
-#endif
 	SAFE_COND_INIT_R(cond, &attr, n); // init thread with right clock assigned
 	pthread_condattr_destroy(&attr);
 }
@@ -286,16 +222,9 @@ void __cs_pthread_cond_init_nolog(const char *n, pthread_cond_t *cond)
 {
 	pthread_condattr_t attr;
 	SAFE_CONDATTR_INIT_NOLOG_R(&attr, n); // init condattr with defaults
-#if 0
-#if defined(HAVE_pthread_condattr_setclock)
-	enum clock_type ctype = cs_getclocktype();
-	SAFE_CONDATTR_SETCLOCK_NOLOG_R(&attr, (ctype == CLOCK_TYPE_MONOTONIC) ? CLOCK_MONOTONIC : CLOCK_REALTIME, n);
-#endif
-#endif
 	SAFE_COND_INIT_NOLOG_R(cond, &attr, n); // init thread with right clock assigned
 	pthread_condattr_destroy(&attr);
 }
-
 
 void sleepms_on_cond(const char *n, pthread_mutex_t *mutex, pthread_cond_t *cond, uint32_t msec)
 {
@@ -318,35 +247,12 @@ void cs_pthread_cond_init_nolog(const char *n, pthread_mutex_t *mutex, pthread_c
 	__cs_pthread_cond_init(n, cond);
 }
 
-enum clock_type cs_getclocktype(void) {
-	if (clock_type == CLOCK_TYPE_UNKNOWN) {
-		struct timespec ts;
-		cs_gettime(&ts); // init clock type
-	}
-	return clock_type;
-}
-
-time_t cs_walltime(struct timeb *tp)
-{
-	// we dont need to fetch time again and calculate if oscam is already using realtimeclock!
-	if (clock_type != CLOCK_TYPE_MONOTONIC)
-		return tp->time;
-
-	struct timespec ts;
-	struct timeval tv;
-
-	cs_gettime(&ts);
-	gettimeofday(&tv, NULL);
-	int64_t skew = tv.tv_sec - ts.tv_sec;
-	return(tp->time + skew);
-}
-
 /* Return real time clock value calculated based on cs_gettime(). Use this instead of time() */
 time_t cs_time(void)
 {
 	struct timeb tb;
 	cs_ftime(&tb);
-	return cs_walltime(&tb);
+	return tb.time;
 }
 
 #ifdef __MACH__
@@ -360,6 +266,5 @@ void cs_gettime(struct timespec *ts)
 	gettimeofday(&tv, NULL);
 	ts->tv_sec = tv.tv_sec;
 	ts->tv_nsec = tv.tv_usec * 1000;
-	clock_type = CLOCK_TYPE_REALTIME;
 	return;
 }

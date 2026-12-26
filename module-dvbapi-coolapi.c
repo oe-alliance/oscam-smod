@@ -43,6 +43,7 @@ typedef struct s_cool_chanhandle
  	int32_t     demux_index;
 	struct s_cool_dmxhandle *dmx_handle;
 	uint32_t    allocated_filters;
+	int8_t      parked;
 } S_COOL_CHANHANDLE;
 
 typedef struct s_cool_dmxhandle
@@ -380,7 +381,8 @@ static void coolapi_read_data(dmx_t *dmx, dmx_callback_data_t *data)
 				continue;
 			}
 
-			dvbapi_process_input(dmx->demux_id, n, buffer, data->len, 0);
+			dmx_t *fdmx = &cdemuxes[COOLDEMUX_DMX_DEV(filter->fd)][COOLDEMUX_FLT_IDX(filter->fd)];
+			dvbapi_process_input(fdmx->demux_id, n, buffer, data->len, 0);
 		}
 	}
 }
@@ -493,11 +495,20 @@ int32_t coolapi_set_filter(int32_t fd, int32_t num, int32_t pid, uint8_t *flt, u
 		coolapi_check_error("cnxt_cbuf_flush", result);
 
 		handle_item->pid            = pid;
+		handle_item->demux_index    = COOLDEMUX_DMX_DEV(fd);
 		handle_item->dmx_handle     = &dmx_handles[COOLDEMUX_DMX_DEV(fd)];
 		dmx_handles[COOLDEMUX_DMX_DEV(fd)].allocated_channels++;
 		ll_append(ll_cool_chanhandle, handle_item);
 
 		cs_log_dbg(D_DVBAPI, "opened new channel %x", (int32_t) handle_item->channel);;
+	}
+	else if(handle_item->parked)
+	{
+		result = cnxt_dmx_set_channel_pid(handle_item->channel, pid);
+		coolapi_check_error("cnxt_dmx_set_channel_pid", result);
+		handle_item->parked = 0;
+		channel_found = 0;
+		cs_log_dbg(D_DVBAPI, "reusing parked channel %x", (int32_t) handle_item->channel);
 	}
 	else
 	{
@@ -510,8 +521,14 @@ int32_t coolapi_set_filter(int32_t fd, int32_t num, int32_t pid, uint8_t *flt, u
 	int32_t has_filter = 0;
 
 	S_COOL_FILTER *filter_item = find_filter_by_chanhandle(handle_item, num);
-	if (filter_item && type == dmx->type && pid == dmx->pid &&
-	    (memcmp(flt, filter_item->filter16, 16) || memcmp(mask, filter_item->mask16, 16)))
+	if (filter_item && filter_item->fd == fd && type == dmx->type && pid == dmx->pid &&
+	    !memcmp(flt, filter_item->filter16, 16) && !memcmp(mask, filter_item->mask16, 16))
+	{
+		SAFE_MUTEX_UNLOCK(&dmx->mutex);
+		return 0;
+	}
+
+	if (filter_item && type == dmx->type && pid == dmx->pid)
 	{
 		cs_log_dbg(D_DVBAPI, "setting new filter fd=%08x demux=%d channel=%x num=%d pid=%04x flt=%x mask=%x, filter exists.. modifying", fd, COOLDEMUX_DMX_DEV(fd), (int32_t) handle_item->channel, num, pid, flt[0], mask[0]);
 		filter_handle = filter_item->filter;
@@ -655,27 +672,30 @@ int32_t coolapi_remove_filter(int32_t fd, int32_t num)
 		result = cnxt_cbuf_flush(handle_item->buffer2, 0);
 		coolapi_check_error("cnxt_cbuf_flush", result);
 
-		result = cnxt_cbuf_detach(handle_item->buffer2, 2, channel);
-		coolapi_check_error("cnxt_cbuf_detach", result);
+		if(dmx->type != TYPE_ECM)
+		{
+			handle_item->parked = 1;
+			channel = NULL;
+		}
+		else
+		{
+			result = cnxt_cbuf_detach(handle_item->buffer2, 2, channel);
+			coolapi_check_error("cnxt_cbuf_detach", result);
 
-		result = cnxt_dmx_channel_detach(channel, 0xB, 0, handle_item->buffer1);
-		coolapi_check_error("cnxt_dmx_channel_detach", result);
+			result = cnxt_dmx_channel_detach(channel, 0xB, 0, handle_item->buffer2);
+			coolapi_check_error("cnxt_dmx_channel_detach", result);
 
-#if 0
-		result = cnxt_dmx_channel_close(channel);
-		coolapi_check_error("cnxt_dmx_channel_close", result);
-#endif
+			result = cnxt_cbuf_close(handle_item->buffer2);
+			coolapi_check_error("cnxt_cbuf_close", result);
 
-		result = cnxt_cbuf_close(handle_item->buffer2);
-		coolapi_check_error("cnxt_cbuf_close", result);
-
-		result = cnxt_cbuf_close(handle_item->buffer1);
-		coolapi_check_error("cnxt_cbuf_close", result);
-		handle_item->channel = NULL;
-		handle_item->buffer1 = NULL;
-		handle_item->buffer2 = NULL;
-		remove_chanhandle(handle_item);
-		dmx_handles[COOLDEMUX_DMX_DEV(fd)].allocated_channels--;
+			result = cnxt_cbuf_close(handle_item->buffer1);
+			coolapi_check_error("cnxt_cbuf_close", result);
+			handle_item->channel = NULL;
+			handle_item->buffer1 = NULL;
+			handle_item->buffer2 = NULL;
+			remove_chanhandle(handle_item);
+			dmx_handles[COOLDEMUX_DMX_DEV(fd)].allocated_channels--;
+		}
 		dmx->pid = -1;
 	} else {
 		result = cnxt_dmx_channel_suspend(channel, 0);
@@ -756,12 +776,23 @@ int32_t coolapi_close_device(int32_t fd)
 }
 
 /* write cw to all demuxes in mask with passed index */
-int32_t coolapi_write_cw(int32_t mask, uint16_t *STREAMpids, int32_t count, ca_descr_t *ca_descr)
+int32_t coolapi_write_cw(int32_t mask, uint16_t *STREAMpids, int32_t count, ca_descr_t *ca_descr, ca_descr_mode_t *mode)
 {
 	int32_t i;
 	uint32_t idx = ca_descr->index;
 	int32_t result;
 	void *channel;
+	uint8_t key[20];
+	uint32_t keylen = 8;
+
+	memcpy(key, ca_descr->cw, 8);
+	if(mode)
+	{
+		uint32_t m[3] = { mode->index, mode->algo, mode->cipher_mode };
+
+		memcpy(key + 8, m, sizeof(m));
+		keylen = 8 + sizeof(m);
+	}
 
 	cs_log_dbg(D_DVBAPI, "cw%d: mask %d index %d pid count %d", ca_descr->parity, mask, idx, count);
 	for(i = 0; i < count; i++)
@@ -776,7 +807,7 @@ int32_t coolapi_write_cw(int32_t mask, uint16_t *STREAMpids, int32_t count, ca_d
 				if(result == 0)
 				{
 					cs_log_dbg(D_DVBAPI, "Found demux %d channel %x for pid %04x", j, (int32_t) channel, pid);
-					result = cnxt_dmx_set_channel_key(channel, 0, ca_descr->parity, ca_descr->cw, 8);
+					result = cnxt_dmx_set_channel_key(channel, 0, ca_descr->parity, key, keylen);
 					coolapi_check_error("cnxt_dmx_set_channel_key", result);
 					if(result != 0)
 					{
@@ -874,6 +905,35 @@ static void coolapi_dmx_close(void)
 static void coolapi_start_api(void);
 static void coolapi_stop_api(void);
 
+static void coolapi_close_parked(void)
+{
+	S_COOL_CHANHANDLE *handle_item;
+	int32_t result;
+
+	if(!ll_cool_chanhandle)
+		{ return; }
+
+	LL_ITER itr = ll_iter_create(ll_cool_chanhandle);
+	while((handle_item = ll_iter_next(&itr)))
+	{
+		if(!handle_item->parked)
+			{ continue; }
+
+		result = cnxt_cbuf_detach(handle_item->buffer2, 2, handle_item->channel);
+		coolapi_check_error("cnxt_cbuf_detach", result);
+		result = cnxt_dmx_channel_detach(handle_item->channel, 0xB, 0, handle_item->buffer2);
+		coolapi_check_error("cnxt_dmx_channel_detach", result);
+		result = cnxt_cbuf_close(handle_item->buffer2);
+		coolapi_check_error("cnxt_cbuf_close", result);
+		result = cnxt_cbuf_close(handle_item->buffer1);
+		coolapi_check_error("cnxt_cbuf_close", result);
+		result = cnxt_dmx_channel_close(handle_item->channel);
+		coolapi_check_error("cnxt_dmx_channel_close", result);
+		handle_item->dmx_handle->allocated_channels--;
+		ll_iter_remove_data(&itr);
+	}
+}
+
 void coolapi_open_all(void)
 {
 	SAFE_MUTEX_LOCK(&demux_lock);
@@ -908,6 +968,7 @@ void coolapi_close_all(void)
 		}
 	}
 
+	coolapi_close_parked();
 	coolapi_dmx_close();
 	coolapi_stop_api();
 	cool_kal_opened = 0;

@@ -71,38 +71,40 @@ char *mk_t_tuntab(TUNTAB *ttab)
 /*
  * Creates a string ready to write as a token into config or WebIf for groups. You must free the returned value through free_mk_t().
  */
-char *mk_t_group(uint64_t grp)
+	char *mk_t_group(group_t grp)
 {
 	int32_t i = 0, needed = 1, pos = 0, dot = 0;
 
-	for(i = 0; i < 64; i++)
+	for(i = 0; i < GROUP_BITS; i++)
 	{
-		if(grp & ((uint64_t)1 << i))
+		if(grp & ((group_t)1 << i))
 		{
 			needed += 2;
-			if(i > 9) { needed += 1; }
+			if(i > 8) { needed += 1; }
+			if(i > 98) { needed += 1; }
 		}
 	}
 
 	char *value;
 	if(needed == 1 || !cs_malloc(&value, needed)) { return ""; }
-	char *saveptr = value;
 
-	for(i = 0; i < 64; i++)
+	for(i = 0; i < GROUP_BITS; i++)
 	{
-		if(grp & ((uint64_t)1 << i))
+		if(grp & ((group_t)1 << i))
 		{
 			if(dot == 0)
 			{
-				snprintf(value + pos, needed - (value - saveptr), "%d", i + 1);
-				if(i > 8) { pos += 2; }
+				snprintf(value + pos, needed - pos, "%d", i + 1);
+				if(i > 98) { pos += 3; }
+				else if(i > 8) { pos += 2; }
 				else { pos += 1; }
 				dot = 1;
 			}
 			else
 			{
-				snprintf(value + pos, needed - (value - saveptr), ",%d", i + 1);
-				if(i > 8) { pos += 3; }
+				snprintf(value + pos, needed - pos, ",%d", i + 1);
+				if(i > 98) { pos += 4; }
+				else if(i > 8) { pos += 3; }
 				else { pos += 2; }
 			}
 		}
@@ -136,7 +138,7 @@ char *mk_t_ftab(FTAB *ftab)
 	for(i = 0; i < ftab->nfilts; i++)
 	{
 		FILTER *cur = &ftab->filts[i];
-		pos += snprintf(ret + pos, maxlen - pos, "%s%04X:", semicolon, cur->caid);
+		pos += snprintf(ret + pos, maxlen - pos, "%s%04X%s", semicolon, cur->caid, cur->nprids ? ":" : "");
 		semicolon = ";";
 		comma = "";
 
@@ -212,6 +214,8 @@ char *mk_t_camd35tcp_port(void)
  */
 char *mk_t_cccam_port(void)
 {
+	if(!cfg.cc_port[0]) { return ""; }
+
 	int32_t i, pos = 0, needed = CS_MAXPORTS * 6 + 8;
 
 	char *value;
@@ -355,6 +359,7 @@ char *mk_t_gbox_dest_peers(void)
 }
 #endif
 
+#ifdef READER_VIACCESS
 /*
  * Creates a string ready to write as a token into config or WebIf for AESKeys. You must free the returned value through free_mk_t().
  */
@@ -442,6 +447,7 @@ char *mk_t_aeskeys(struct s_reader *rdr)
 	memcpy(value, tmp, pos + 1);
 	return (value);
 }
+#endif
 
 /*
  * Creates a string ready to write as a token into config or WebIf for the Newcamd Port. You must free the returned value through free_mk_t().
@@ -571,21 +577,39 @@ char *mk_t_service(SIDTABS *sidtabs)
 	int32_t i, pos;
 	char *dot;
 	char *value;
+	int32_t needed = 1;
 	struct s_sidtab *sidtab = cfg.sidtab;
-	if(!sidtab || (!sidtabs->ok && !sidtabs->no) || !cs_malloc(&value, 1024)) { return ""; }
+	if(!sidtab || (!sidtabs->ok && !sidtabs->no)) { return ""; }
+
+	for(i = 0; sidtab; sidtab = sidtab->next, i++)
+	{
+		if(i >= MAX_SIDBITS) { break; }
+		if(sidtabs->ok & ((SIDTABBITS)1 << i))
+		{
+			needed += cs_strlen(sidtab->label) + 1;
+		}
+		if(sidtabs->no & ((SIDTABBITS)1 << i))
+		{
+			needed += cs_strlen(sidtab->label) + 2;
+		}
+	}
+
+	if(needed == 1 || !cs_malloc(&value, needed)) { return ""; }
 
 	value[0] = '\0';
 
+	sidtab = cfg.sidtab;
 	for(i = pos = 0, dot = ""; sidtab; sidtab = sidtab->next, i++)
 	{
+		if(i >= MAX_SIDBITS) { break; }
 		if(sidtabs->ok & ((SIDTABBITS)1 << i))
 		{
-			pos += snprintf(value + pos, 1024 - pos, "%s%s", dot, sidtab->label);
+			pos += snprintf(value + pos, needed - pos, "%s%s", dot, sidtab->label);
 			dot = ",";
 		}
 		if(sidtabs->no & ((SIDTABBITS)1 << i))
 		{
-			pos += snprintf(value + pos, 1024 - pos, "%s!%s", dot, sidtab->label);
+			pos += snprintf(value + pos, needed - pos, "%s!%s", dot, sidtab->label);
 			dot = ",";
 		}
 	}
@@ -719,7 +743,7 @@ char *mk_t_iprange(struct s_ip *range)
 	struct s_ip *cip;
 	char *value, *dot = "";
 	int32_t needed = 1, pos = 0;
-	for(cip = range; cip; cip = cip->next) { needed += 32; }
+	for(cip = range; cip; cip = cip->next) { needed += (INET6_ADDRSTRLEN * 2) + 2; }
 
 	char tmp[needed];
 
@@ -975,7 +999,7 @@ char *mk_t_emmbylen(struct s_reader *rdr)
 	}
 
 	// the trailing zero is already included: it's the first ","
-	if(!cs_malloc(&value, needed))
+	if(!needed || !cs_malloc(&value, needed))
 		{ return ""; }
 
 	pos = value;
@@ -1016,10 +1040,15 @@ char *mk_t_allowedprotocols(struct s_auth *account)
 	{
 		if((account->allowedprotocols & tmp) == tmp)
 		{
-			pos += snprintf(value + pos, needed, "%s%s", dot, tag[i]);
+			pos += snprintf(value + pos, needed - pos, "%s%s", dot, tag[i]);
 			dot = ",";
 		}
 		tmp = tmp << 1;
+	}
+	if(!value[0])
+	{
+		NULLFREE(value);
+		return "";
 	}
 	return value;
 }
@@ -1031,81 +1060,84 @@ char *mk_t_allowedprotocols(struct s_auth *account)
 
 char *mk_t_allowedtimeframe(struct s_auth *account)
 {
+	if(!account || !account->allowedtimeframe_set)
+		{ return ""; }
+
 	char *result;
 	if(!cs_malloc(&result, MAXALLOWEDTF))
 		{ return ""; }
 
-	if(account->allowedtimeframe_set)
+	char mytime[8];
+	uint8_t day;
+	uint8_t value_in_day = 0;
+	uint8_t intime = 0;
+	uint8_t minutes = 0;
+	uint8_t hours;
+	char septime[2] = {'\0'};
+	char sepday[2] = {'\0'};
+
+	for(day = 0; day < SIZE_SHORTDAY; day++)
 	{
-		char mytime[8];
-		uint8_t day;
-		uint8_t value_in_day = 0;
-		uint8_t intime = 0;
-		uint8_t minutes =0;
-		uint8_t hours;
-		char septime[2] = {'\0'};
-		char sepday[2] = {'\0'};
-
-		for(day = 0; day < SIZE_SHORTDAY; day++)
+		for(hours = 0; hours < 24; hours++)
 		{
-			for(hours = 0; hours < 24; hours++)
+			for(minutes = 0; minutes < 60; minutes++)
 			{
-				for(minutes = 0; minutes < 60; minutes++)
+				if(CHECK_BIT(account->allowedtimeframe[day][hours][minutes / 30], (minutes % 30)))
 				{
-					if(CHECK_BIT(account->allowedtimeframe[day][hours][minutes / 30], (minutes % 30)))
+					if(value_in_day == 0)
 					{
-						if(value_in_day == 0)
-						{
-							cs_strncat(result, &sepday[0], MAXALLOWEDTF);
-							cs_strncat(result, (char *)shortDay[day], MAXALLOWEDTF);
-							cs_strncat(result, "@", MAXALLOWEDTF);
-							value_in_day = 1;
-							intime = 0;
-							sepday[0] = ';';
-							septime[0] = '\0';
-						}
-
-						if(!intime)
-						{
-							cs_strncat(result, &septime[0], MAXALLOWEDTF);
-							snprintf(mytime, sizeof(mytime), "%02d:%02d", hours, minutes);
-							cs_strncat(result, mytime, MAXALLOWEDTF);
-							cs_strncat(result, "-", MAXALLOWEDTF);
-							septime[0] = ',';
-							intime = 1;
-						}
-
-						// Special case 23H59 is enabled we close the day at 24H00
-						if(((hours * 60) + minutes) == 1439)
-						{
-							cs_strncat(result, "24:00", MAXALLOWEDTF);
-							intime = 0;
-							septime[0] = '\0';
-							value_in_day = 0;
-						}
+						cs_strncat(result, &sepday[0], MAXALLOWEDTF);
+						cs_strncat(result, (char *)shortDay[day], MAXALLOWEDTF);
+						cs_strncat(result, "@", MAXALLOWEDTF);
+						value_in_day = 1;
+						intime = 0;
+						sepday[0] = ';';
+						septime[0] = '\0';
 					}
-					else if(intime)
+
+					if(!intime)
 					{
+						cs_strncat(result, &septime[0], MAXALLOWEDTF);
 						snprintf(mytime, sizeof(mytime), "%02d:%02d", hours, minutes);
 						cs_strncat(result, mytime, MAXALLOWEDTF);
+						cs_strncat(result, "-", MAXALLOWEDTF);
 						septime[0] = ',';
+						intime = 1;
+					}
+
+					// Special case 23H59 is enabled we close the day at 24H00
+					if(((hours * 60) + minutes) == 1439)
+					{
+						cs_strncat(result, "24:00", MAXALLOWEDTF);
 						intime = 0;
+						septime[0] = '\0';
+						value_in_day = 0;
 					}
 				}
+				else if(intime)
+				{
+					snprintf(mytime, sizeof(mytime), "%02d:%02d", hours, minutes);
+					cs_strncat(result, mytime, MAXALLOWEDTF);
+					septime[0] = ',';
+					intime = 0;
+				}
 			}
-			value_in_day = 0;
 		}
+		value_in_day = 0;
 	}
-	else
+
+	if(!result[0])
 	{
-		result = "";
+		NULLFREE(result);
+		return "";
 	}
 	return result;
 }
 
 /*
- * mk_t-functions give back a constant empty string when allocation fails or when the result is an empty string.
- * This function thus checks the stringlength and only frees if necessary.
+ * mk_t-functions may return a constant empty string literal on allocation failure
+ * or when the result is empty. Always release results via free_mk_t(); do not
+ * free the returned value directly.
  */
 void free_mk_t(char *value)
 {

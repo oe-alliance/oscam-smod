@@ -1,0 +1,103 @@
+name: Windows (Cygwin)
+
+# Builds oscam for 64 bit Windows with Cygwin (SSL, libusb, PC/SC) and offers
+# the binary together with the Cygwin DLLs it needs as one 7z archive.
+#
+# With the repository secrets CARDLIST_PATCH and PACKAGE_PASSWORD set, the
+# private card list patch is applied before the build and the archive is
+# encrypted with the password, see .github/scripts/windows-cygwin.sh.
+# Without them, e.g. in a fork, a plain build is made.
+#
+# No pull_request trigger on purpose: the secrets are only used for pushes
+# to this repository and for runs started by hand.
+
+on:
+  push:
+    branches: [ master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-cygwin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build oscam (x86_64-pc-cygwin)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      file: ${{ steps.build.outputs.file }}
+      tag: ${{ steps.build.outputs.tag }}
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - name: Configure git
+        # LF line endings in the checkout. And when the job ends, the checkout action cleans
+        # up with the git it finds first, which then is the one of Cygwin: without this
+        # exception that one refuses the work tree and the run gets a warning.
+        run: |
+          git config --global core.autocrlf input
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the version string counts the commits
+
+      - name: Install Cygwin
+        uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18 # v7.0.0
+        with:
+          packages: >-
+            gcc-core make patch git gzip
+            libssl-devel libusb1.0-devel zlib-devel
+            w32api-headers w32api-runtime
+            p7zip
+
+      - name: Build and pack
+        id: build
+        env:
+          CARDLIST_PATCH: ${{ secrets.CARDLIST_PATCH }}
+          PACKAGE_PASSWORD: ${{ secrets.PACKAGE_PASSWORD }}
+        run: bash .github/scripts/windows-cygwin.sh
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.build.outputs.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+  # Artifacts are deleted after some weeks, so the archive also goes to a release, which stays.
+  # The Windows and the Linux build of a commit share one release. This is a job of its own,
+  # so that the build never runs with a token that can write to the repository.
+  release:
+    name: Add the archive to the release of this build
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.file }}
+          path: release
+
+      - name: Create the release or add to it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          notes=$(printf '%s\n' \
+            "Built automatically from commit $GITHUB_SHA." \
+            "" \
+            "The archives hold the binaries of the Linux build (mips32el, aarch64, cortexa15hf, x86_64) and of the Windows build (Cygwin, 64 bit, with the DLLs it needs). Each has a BUILD.txt with the details. Builds with the private card list are encrypted.")
+          # whichever of the two jobs comes first creates the release
+          gh release view "$TAG" > /dev/null 2>&1 \
+            || gh release create "$TAG" --target "$GITHUB_SHA" --title "oscam-smod $VERSION" --notes "$notes" \
+            || gh release view "$TAG" > /dev/null
+          gh release upload "$TAG" release/* --clobber

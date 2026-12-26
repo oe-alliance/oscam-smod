@@ -7,8 +7,10 @@
 #include "oscam-net.h"
 #include "oscam-string.h"
 #include "oscam-reader.h"
-#include "module-emulator-streamserver.h"
+#ifdef MODULE_STREAMRELAY
+#include "module-streamrelay.h"
 #include "oscam-chk.h"
+#endif
 
 static int32_t radegast_connect(void);
 
@@ -18,33 +20,125 @@ static int32_t radegast_send(struct s_client *client, uint8_t *buf)
 	return (send(client->pfd, buf, l, 0));
 }
 
+#define RADEGAST_FRAME_TIMEOUT_SEC 10
+
+static int32_t radegast_remaining_ms(const struct timespec *deadline)
+{
+	struct timespec now;
+	if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		{ return -1; }
+	int64_t remaining = (int64_t)(deadline->tv_sec - now.tv_sec) * 1000
+		+ (deadline->tv_nsec - now.tv_nsec) / 1000000;
+	if(remaining <= 0)
+		{ return 0; }
+	return (remaining > INT32_MAX) ? INT32_MAX : (int32_t)remaining;
+}
+
+static int32_t radegast_recv_exact(int32_t handle, uint8_t *buf, size_t len, const struct timespec *deadline)
+{
+	size_t off = 0;
+#ifdef MSG_DONTWAIT
+	const int32_t recv_flags = MSG_DONTWAIT;
+#else
+	const int32_t recv_flags = 0;
+#endif
+
+	while(off < len)
+	{
+		int32_t remaining = radegast_remaining_ms(deadline);
+		if(remaining <= 0)
+		{
+			errno = ETIMEDOUT;
+			return -1;
+		}
+
+		struct pollfd pfd = { .fd = handle, .events = POLLIN | POLLPRI };
+		int32_t prc = poll(&pfd, 1, remaining);
+		if(prc < 0)
+		{
+			if(errno == EINTR || errno == EAGAIN)
+				{ continue; }
+			return -1;
+		}
+		if(prc == 0)
+		{
+			errno = ETIMEDOUT;
+			return -1;
+		}
+		if(pfd.revents & (POLLERR | POLLNVAL))
+			{ return -1; }
+
+		ssize_t n = cs_recv(handle, buf + off, len - off, recv_flags);
+		if(n > 0)
+		{
+			off += (size_t)n;
+			continue;
+		}
+		if(n == 0)
+			{ return -1; }
+		if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+			{ continue; }
+		return -1;
+	}
+
+	return (int32_t)off;
+}
+
 static int32_t radegast_recv(struct s_client *client, uint8_t *buf, int32_t l)
 {
-	int32_t n;
-	if(!client->pfd) { return (-1); }
-	if(client->typ == 'c') // server code
+	struct timespec deadline;
+	int32_t n, body_len;
+
+	if(!client || client->pfd <= 0 || !buf || l < 2)
+		{ return (-1); }
+
+	if(clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+		{ return (-1); }
+	deadline.tv_sec += RADEGAST_FRAME_TIMEOUT_SEC;
+
+	n = radegast_recv_exact(client->pfd, buf, 2, &deadline);
+	if(n != 2)
+		{ return (-1); }
+
+	body_len = buf[1];
+	if(body_len > l - 2)
+		{ return (-1); }
+
+	if(client->typ != 'c') // client code: validate response header before reading body
 	{
-		if((n = cs_recv(client->pfd, buf, l, 0)) > 0)
-			{ client->last = time((time_t *) 0); }
-	}
-	else // client code
-	{
-		if((n = cs_recv(client->pfd, buf, l, 0)) > 0)
+		if(!((buf[0] == 0x02 && (body_len == 0x12 || body_len == 0x02))
+			|| (buf[0] == 0x81 && body_len == 0x00)))
 		{
-			cs_log_dump_dbg(D_CLIENT, buf, n, "radegast: received %d bytes from %s", n, remote_txt());
-			client->last = time((time_t *) 0);
-			if((buf[0] == 0x02) && (buf[1] == 0x12) && (buf[2] == 0x05) && (buf[3] == 0x10)) { return (n); }  // dcw received
-			else if((buf[0] == 0x02) && (buf[1] == 0x02) && (buf[2] == 0x04) && (buf[3] == 0x00)) { return (n); }  // dcw no found
-			else if((buf[0] == 0x81) && (buf[1] == 0x00)) { return (n); }  // cmd unknown
-			else { n = -1; }// no cmd radegast disconnect
+			cs_log_dump_dbg(D_CLIENT, buf, 2, "radegast: received invalid header from %s", remote_txt());
+			return (-1);
 		}
 	}
+
+	if(body_len > 0)
+	{
+		n = radegast_recv_exact(client->pfd, buf + 2, (size_t)body_len, &deadline);
+		if(n != body_len)
+			{ return (-1); }
+	}
+
+	n = 2 + body_len;
+	client->last = time((time_t *) 0);
+
+	if(client->typ != 'c') // client code
+	{
+		cs_log_dump_dbg(D_CLIENT, buf, n, "radegast: received %d bytes from %s", n, remote_txt());
+		if((buf[0] == 0x02) && (buf[1] == 0x12) && (buf[2] == 0x05) && (buf[3] == 0x10)) { return (n); }  // dcw received
+		else if((buf[0] == 0x02) && (buf[1] == 0x02) && (buf[2] == 0x04) && (buf[3] == 0x00)) { return (n); }  // dcw no found
+		else if((buf[0] == 0x81) && (buf[1] == 0x00)) { return (n); }  // cmd unknown
+		else { return (-1); } // no cmd radegast disconnect
+	}
+
 	return (n);
 }
 
-static int32_t radegast_recv_chk(struct s_client *client, uint8_t *dcw, int32_t *rc, uint8_t *buf, int32_t UNUSED(n))
+static int32_t radegast_recv_chk(struct s_client *client, uint8_t *dcw, int32_t *rc, uint8_t *buf, int32_t n)
 {
-	if((buf[0] == 2) && (buf[1] == 0x12))
+	if(n == 20 && buf[0] == 0x02 && buf[1] == 0x12 && buf[2] == 0x05 && buf[3] == 0x10)
 	{
 		char tmp_dbg[33];
 		memcpy(dcw, buf + 4, 16);
@@ -88,9 +182,12 @@ static void radegast_send_dcw(struct s_client *client, ECM_REQUEST *er)
 	mbuf[0] = 0x02; // DCW
 	if(er->rc < E_NOTFOUND)
 	{
-		if(chk_ctab_ex(er->caid, &cfg.emu_stream_relay_ctab) && cfg.emu_stream_relay_enabled)
+#ifdef MODULE_STREAMRELAY
+		if((cfg.stream_relay_ctab.ctnum == 0 || chk_ctab_ex(er->caid, &cfg.stream_relay_ctab)) && cfg.stream_relay_enabled)
+		{
 			stream_write_cw(er);
-
+		}
+#endif
 		mbuf[1] = 0x12; // len (overall)
 		mbuf[2] = 0x05; // ACCESS
 		mbuf[3] = 0x10; // len
@@ -108,44 +205,76 @@ static void radegast_send_dcw(struct s_client *client, ECM_REQUEST *er)
 static void radegast_process_ecm(uint8_t *buf, int32_t l)
 {
 	int32_t i, n, sl;
+	uint16_t caid = 0, srvid = 0;
+	uint32_t prid = 0;
+	int16_t ecmlen = 0;
+	const uint8_t *ecm_ptr = NULL;
+	bool corrupt = false;
 	ECM_REQUEST *er;
 	struct s_client *cl = cur_client();
 
-	if(!(er = get_ecmtask()))
-		{ return; }
-
-	for(i = 0; i+1 < l; i += (sl + 2))
+	if(!buf || l <= 0)
 	{
+		cs_log("WARNING: ECM-request corrupt");
+		return;
+	}
+
+	for(i = 0; i < l; i += (sl + 2))
+	{
+		if(l - i < 2)
+		{
+			corrupt = true;
+			break;
+		}
+
 		sl = buf[i + 1];
+		if(sl > l - i - 2)
+		{
+			corrupt = true;
+			break;
+		}
 
 		switch(buf[i])
 		{
 			case 2: // CAID (upper byte only, oldstyle)
-				if(i+2 >= l)
-					{ break; }
-				er->caid = buf[i + 2] << 8;
+				if(sl < 1)
+				{
+					corrupt = true;
+					break;
+				}
+				caid = buf[i + 2] << 8;
 				break;
 
 			case 10: // CAID
-				if(i+3 >= l)
-					{ break; }
-				er->caid = b2i(2, buf + i + 2);
+				if(sl < 2)
+				{
+					corrupt = true;
+					break;
+				}
+				caid = b2i(2, buf + i + 2);
 				break;
 
 			case 3: // ECM DATA
-				if(i+4 >= l)
-					{ break; }
-				er->ecmlen = (((buf[i + 1 + 2] & 0x0F) << 8) | buf[i + 2 + 2]) + 3;
-				if(er->ecmlen < 3 || er->ecmlen > MAX_ECM_SIZE || i+2+er->ecmlen > l)
-					{ break; }
-				memcpy(er->ecm, buf + i + 2, er->ecmlen);
+			{
+				if(sl < 3)
+				{
+					corrupt = true;
+					break;
+				}
+				int32_t sct_len = (((buf[i + 3] & 0x0F) << 8) | buf[i + 4]) + 3;
+				if(sct_len < 3 || sct_len > sl || sct_len > MAX_ECM_SIZE)
+				{
+					corrupt = true;
+					break;
+				}
+				ecm_ptr = buf + i + 2;
+				ecmlen = (int16_t)sct_len;
 				break;
+			}
 
 			case 6: // PROVID (ASCII)
-				if(i+2+sl > l)
-					{ break; }
 				n = (sl > 6) ? 3 : (sl >> 1);
-				er->prid = cs_atoi((char *) buf + i + 2 + sl - (n << 1), n, 0);
+				prid = (n > 0) ? cs_atoi((char *) buf + i + 2 + sl - (n << 1), n, 0) : 0;
 				break;
 
 			case 7: // KEYNR (ASCII), not needed
@@ -155,17 +284,38 @@ static void radegast_process_ecm(uint8_t *buf, int32_t l)
 				break;
 
 			case 9: // Adding srvid because ECM contains 0000
-				if(i+2 >= l)
-					{ break; }
-				er->srvid = (buf[i + 4] << 8 ) | (buf[i + 2]);
+				if(sl < 3)
+				{
+					corrupt = true;
+					break;
+				}
+				srvid = (buf[i + 4] << 8) | buf[i + 2];
 				break;
 		}
+
+		if(corrupt)
+			{ break; }
 	}
 
-	if(l != i)
-		{ cs_log("WARNING: ECM-request corrupt"); }
-	else
-		{ get_cw(cl, er); }
+	if(corrupt || l != i)
+	{
+		cs_log("WARNING: ECM-request corrupt");
+		return;
+	}
+
+	if(!(er = get_ecmtask()))
+		{ return; }
+
+	er->caid = caid;
+	er->prid = prid;
+	er->srvid = srvid;
+	if(ecm_ptr)
+	{
+		er->ecmlen = ecmlen;
+		memcpy(er->ecm, ecm_ptr, ecmlen);
+	}
+
+	get_cw(cl, er);
 }
 
 static void radegast_process_unknown(uint8_t *buf)
@@ -177,7 +327,7 @@ static void radegast_process_unknown(uint8_t *buf)
 
 static void *radegast_server(struct s_client *client, uint8_t *mbuf, int32_t n)
 {
-	if(n < 3)
+	if(n < 3 || n != 2 + mbuf[1])
 		{ return NULL; }
 
 	if(!client->init_done)
@@ -202,7 +352,11 @@ static void *radegast_server(struct s_client *client, uint8_t *mbuf, int32_t n)
 static int32_t radegast_send_ecm(struct s_client *client, ECM_REQUEST *er)
 {
 	uint8_t provid_buf[8];
-	uint8_t header[22] = "\x02\x01\x00\x06\x08\x30\x30\x30\x30\x30\x30\x30\x30\x07\x04\x30\x30\x30\x38\x08\x01\x02";
+	uint8_t header[22]
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L //gcc-15+
+	__attribute__((nonstring))
+#endif
+	= "\x02\x01\x00\x06\x08\x30\x30\x30\x30\x30\x30\x30\x30\x07\x04\x30\x30\x30\x38\x08\x01\x02";
 	uint8_t *ecmbuf;
 
 	uint8_t *SubECMp;
@@ -306,12 +460,19 @@ static int32_t radegast_send_ecm(struct s_client *client, ECM_REQUEST *er)
 	return ((n < 1) ? (-1) : 0);
 }
 
-int32_t radegast_cli_init(struct s_client *cl)
+static int32_t radegast_connect_client(struct s_client *cl)
 {
 	int32_t handle;
 
+	if(!cl || !cl->reader)
+		{ return -1; }
+
+	if(cl->reader->tcp_connected >= 2 && cl->udp_fd)
+		{ return 0; }
+
 	handle = network_tcp_connection_open(cl->reader);
-	if(handle < 0) { return -1; }
+	if(handle < 0)
+		{ return -1; }
 
 	cs_log("radegast: proxy %s:%d (fd=%d)", cl->reader->device, cl->reader->r_port, cl->udp_fd);
 
@@ -319,11 +480,30 @@ int32_t radegast_cli_init(struct s_client *cl)
 	cl->reader->card_status = CARD_INSERTED;
 	cl->reader->last_g = cl->reader->last_s = time((time_t *)0);
 
-	cs_log_dbg(D_CLIENT, "radegast: last_s=%ld, last_g=%ld", cl->reader->last_s, cl->reader->last_g);
+	cs_log_dbg(D_CLIENT, "radegast: last_s=%" PRId64 ", last_g=%" PRId64, (int64_t)cl->reader->last_s, (int64_t)cl->reader->last_g);
 
 	cl->pfd = cl->udp_fd;
 
-	return (0);
+	return 0;
+}
+
+int32_t radegast_cli_init(struct s_client *cl)
+{
+	if(!cl || !cl->reader)
+		{ return -1; }
+
+	if(cl->reader->r_port <= 0)
+	{
+		rdr_log(cl->reader, "invalid port %d for server %s", cl->reader->r_port, cl->reader->device);
+		return -1;
+	}
+
+	// Attempt an initial connection, but keep local initialization intact on
+	// transient DNS or socket failures so demand-driven ECMs and idle reconnects
+	// can recover later.
+	radegast_connect_client(cl);
+
+	return 0;
 }
 
 static void radegast_server_init(struct s_client *cl)
@@ -342,7 +522,7 @@ static int32_t radegast_connect(void)
 {
 	struct s_client *cl = cur_client();
 
-	if(cl->reader->tcp_connected < 2 && radegast_cli_init(cl) < 0)
+	if(cl->reader->tcp_connected < 2 && radegast_connect_client(cl) < 0)
 		{ return 0; }
 
 	if(!cl->udp_fd)
@@ -362,7 +542,7 @@ void radegast_idle(void)
 	{
 		int32_t time_diff;
 		time_diff = llabs(now - rdr->last_s);
-		if(time_diff > (rdr->tcp_ito))
+		if(rdr->tcp_connected && time_diff > (rdr->tcp_ito))
 		{
 			network_tcp_connection_close(rdr, "inactivity");
 			return;

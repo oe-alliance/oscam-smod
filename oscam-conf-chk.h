@@ -9,7 +9,11 @@ void chk_cacheex_cwcheck_valuetab(char *lbrlt, CWCHECKTAB *tab);
 void chk_cacheex_hitvaluetab(char *lbrlt, CECSPVALUETAB *tab);
 void chk_tuntab(char *tunasc, TUNTAB *ttab);
 void chk_services(char *labels, SIDTABS *sidtabs);
+#define CHK_FTAB_ALLOW_CAID  0x01
+#define CHK_FTAB_COMMA_CAIDS 0x02
+
 void chk_ftab(char *value, FTAB *ftab);
+void chk_ftab_ex(char *value, FTAB *ftab, uint32_t flags);
 void chk_cltab(char *classasc, CLASSTAB *clstab);
 void chk_port_tab(char *portasc, PTAB *ptab);
 void chk_port_camd35_tab(char *portasc, PTAB *ptab);

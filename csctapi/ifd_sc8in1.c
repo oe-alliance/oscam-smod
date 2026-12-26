@@ -48,11 +48,29 @@ struct sc8in1_data
 	unsigned char cardstatus;
 	unsigned char mcr_type;
 	CS_MUTEX_LOCK sc8in1_lock;
+	pthread_mutex_t lifecycle_mutex;
 	struct s_sc8in1_display *display;
 	CS_MUTEX_LOCK sc8in1_display_lock;
+	pthread_mutex_t display_running_mutex;
 	unsigned char display_running;
 	pthread_t display_thread;
 };
+
+static unsigned char sc8in1_display_is_running(struct sc8in1_data *crdr_data)
+{
+	unsigned char running;
+	SAFE_MUTEX_LOCK(&crdr_data->display_running_mutex);
+	running = crdr_data->display_running;
+	SAFE_MUTEX_UNLOCK(&crdr_data->display_running_mutex);
+	return running;
+}
+
+static void sc8in1_set_display_running(struct sc8in1_data *crdr_data, unsigned char running)
+{
+	SAFE_MUTEX_LOCK(&crdr_data->display_running_mutex);
+	crdr_data->display_running = running;
+	SAFE_MUTEX_UNLOCK(&crdr_data->display_running_mutex);
+}
 
 #ifdef WITH_DEBUG
 static int32_t Sc8in1_DebugSignals(struct s_reader *reader, uint16_t slot, const char *extra)
@@ -569,7 +587,7 @@ static void *mcr_update_display_thread(void *param)
 
 	set_thread_name(__func__);
 
-	while(crdr_data->display_running)
+	while(sc8in1_display_is_running(crdr_data))
 	{
 		uint16_t display_sleep = DEFAULT_SLEEP_TIME;
 
@@ -593,25 +611,32 @@ static void *mcr_update_display_thread(void *param)
 
 			// display the next character
 			cs_writelock(__func__, &crdr_data->sc8in1_lock);
-			if(crdr_data->display->blocking)
+			if(sc8in1_display_is_running(crdr_data))
 			{
-				uint16_t i = 0;
-				for(i = 0; i < crdr_data->display->text_length; i++)
+				if(crdr_data->display->blocking)
+				{
+					uint16_t i = 0;
+					for(i = 0; i < crdr_data->display->text_length; i++)
+					{
+						if(!sc8in1_display_is_running(crdr_data))
+							{ break; }
+						if(mcrWriteDisplayAscii(crdr_data->current_reader,
+												crdr_data->display->text[++crdr_data->display->last_char - 1], 0xFF))
+						{
+							rdr_log(reader, "SC8in1: Error in mcr_update_display_thread write");
+						}
+						if(!sc8in1_display_is_running(crdr_data))
+							{ break; }
+						cs_sleepms(display_sleep);
+					}
+				}
+				else
 				{
 					if(mcrWriteDisplayAscii(crdr_data->current_reader,
 											crdr_data->display->text[++crdr_data->display->last_char - 1], 0xFF))
 					{
 						rdr_log(reader, "SC8in1: Error in mcr_update_display_thread write");
 					}
-					cs_sleepms(display_sleep);
-				}
-			}
-			else
-			{
-				if(mcrWriteDisplayAscii(crdr_data->current_reader,
-										crdr_data->display->text[++crdr_data->display->last_char - 1], 0xFF))
-				{
-					rdr_log(reader, "SC8in1: Error in mcr_update_display_thread write");
 				}
 			}
 			cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
@@ -631,7 +656,8 @@ static void *mcr_update_display_thread(void *param)
 		{
 			cs_writeunlock(__func__, &crdr_data->sc8in1_display_lock);
 		}
-		cs_sleepms(display_sleep);
+		if(sc8in1_display_is_running(crdr_data))
+			{ cs_sleepms(display_sleep); }
 	}
 	pthread_exit(NULL);
 	return NULL;
@@ -828,9 +854,12 @@ static int32_t Sc8in1_Init(struct s_reader *reader)
 			}
 
 			// Start display thread
-			crdr_data->display_running = 1;
+			sc8in1_set_display_running(crdr_data, 1);
 
-			start_thread("mcr_update_display", mcr_update_display_thread, (void *)(reader), &crdr_data->display_thread, 0, 1);
+			if(start_thread("mcr_update_display", mcr_update_display_thread, (void *)(reader), &crdr_data->display_thread, 0, 1))
+			{
+				sc8in1_set_display_running(crdr_data, 0);
+			}
 		}
 	}
 
@@ -957,6 +986,8 @@ static int32_t Sc8in1_GetActiveHandle(struct s_reader *reader, uint8_t onlyEnabl
 	// slot of the same physical reader.
 	// Or returns 0 otherwise.
 	struct sc8in1_data *crdr_data = reader->crdr_data;
+	int32_t active_handle = 0;
+	cs_readlock(__func__, &readerlist_lock);
 	struct s_reader *rdr;
 	LL_ITER itr = ll_iter_create(configured_readers);
 	while((rdr = ll_iter_next(&itr)))
@@ -966,11 +997,13 @@ static int32_t Sc8in1_GetActiveHandle(struct s_reader *reader, uint8_t onlyEnabl
 			if((reader != rdr) && (crdr_data == rdr->crdr_data)
 					&& rdr->handle != 0 && (onlyEnabledReaders ? rdr->enable != 0 : 1))
 			{
-				return rdr->handle;
+				active_handle = rdr->handle;
+				break;
 			}
 		}
 	}
-	return OK;
+	cs_readunlock(__func__, &readerlist_lock);
+	return active_handle;
 }
 
 static int32_t Sc8in1_Close(struct s_reader *reader)
@@ -979,7 +1012,7 @@ static int32_t Sc8in1_Close(struct s_reader *reader)
 	// then close the serial port. Otherwise select next acive slot.
 	struct sc8in1_data *crdr_data = reader->crdr_data;
 	rdr_log_dbg(reader, D_IFD, "Closing SC8in1 device %s", reader->device);
-	bool status = ERROR;
+	bool status = OK;
 
 	if(Sc8in1_GetActiveHandle(reader, 1))
 	{
@@ -989,6 +1022,8 @@ static int32_t Sc8in1_Close(struct s_reader *reader)
 		// select next active reader slot, so getstatus still works
 		if(crdr_data->current_slot == reader->slot)
 		{
+			struct s_reader *next_rdr = NULL;
+			cs_readlock(__func__, &readerlist_lock);
 			struct s_reader *rdr;
 			for(rdr = first_active_reader; rdr; rdr = rdr->next)
 			{
@@ -997,22 +1032,32 @@ static int32_t Sc8in1_Close(struct s_reader *reader)
 					if((reader != rdr) && (crdr_data == rdr->crdr_data)
 							&& rdr->handle != 0)
 					{
-						status = Sc8in1_Selectslot(rdr, rdr->slot);
+						next_rdr = rdr;
 						break;
 					}
 				}
+			}
+			cs_readunlock(__func__, &readerlist_lock);
+			if(next_rdr)
+			{
+				status = Sc8in1_Selectslot(next_rdr, next_rdr->slot);
 			}
 		}
 	}
 	else
 	{
-		if(crdr_data->mcr_type)
+		if(crdr_data->mcr_type && sc8in1_display_is_running(crdr_data))
 		{
-			// disable reader threads
-			crdr_data->display_running = 0;
-			SAFE_THREAD_JOIN(crdr_data->display_thread, NULL);
+			// Stop display thread once while holding lifecycle_mutex, releasing sc8in1_lock
+			// across pthread_join() so mcr_update_display_thread() never blocks on sc8in1_lock.
+			sc8in1_set_display_running(crdr_data, 0);
+			pthread_t display_thread = crdr_data->display_thread;
+			cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
+			SAFE_THREAD_JOIN(display_thread, NULL);
+			cs_writelock(__func__, &crdr_data->sc8in1_lock);
 		}
 		// disable other slots
+		cs_readlock(__func__, &readerlist_lock);
 		struct s_reader *rdr;
 		LL_ITER itr = ll_iter_create(configured_readers);
 		while((rdr = ll_iter_next(&itr)))
@@ -1025,6 +1070,7 @@ static int32_t Sc8in1_Close(struct s_reader *reader)
 				}
 			}
 		}
+		cs_readunlock(__func__, &readerlist_lock);
 		// close serial port
 		if(reader->handle != 0)
 		{
@@ -1113,6 +1159,8 @@ static int32_t Sc8in1_InitLocks(struct s_reader *reader)
 				{ snprintf(buff2, 128, "display_sc8in1_lock_%.64s", reader->device); }
 			cs_lock_create(__func__, &crdr_data->sc8in1_lock, ESTR(buff), 40000);
 			cs_lock_create(__func__, &crdr_data->sc8in1_display_lock, ESTR(buff2), 10000);
+			SAFE_MUTEX_INIT(&crdr_data->display_running_mutex, NULL);
+			SAFE_MUTEX_INIT(&crdr_data->lifecycle_mutex, NULL);
 		}
 		else
 		{
@@ -1161,11 +1209,13 @@ static void sc8in1_display(struct s_reader *reader, char *message)
 static int32_t sc8in1_init(struct s_reader *reader)
 {
 	struct sc8in1_data *crdr_data = reader->crdr_data;
+	SAFE_MUTEX_LOCK(&crdr_data->lifecycle_mutex);
 	cs_writelock(__func__, &crdr_data->sc8in1_lock);
 	if(reader->handle != 0)   //this reader is already initialized
 	{
 		rdr_log_dbg(reader, D_DEVICE, "%s Sc8in1 already open", __func__);
 		cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
+		SAFE_MUTEX_UNLOCK(&crdr_data->lifecycle_mutex);
 		return OK;
 	}
 	//get physical device name
@@ -1187,6 +1237,7 @@ static int32_t sc8in1_init(struct s_reader *reader)
 			rdr_log(reader, "ERROR: Opening device %s with real device %s (errno=%d %s)", reader->device, deviceName, errno, strerror(errno));
 			reader->handle = 0;
 			cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
+			SAFE_MUTEX_UNLOCK(&crdr_data->lifecycle_mutex);
 			return ERROR;
 		}
 	}
@@ -1195,6 +1246,7 @@ static int32_t sc8in1_init(struct s_reader *reader)
 		// serial port already initialized
 		rdr_log_dbg(reader, D_DEVICE, "%s another Sc8in1 already open", __func__);
 		cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
+		SAFE_MUTEX_UNLOCK(&crdr_data->lifecycle_mutex);
 		return OK;
 	}
 	if(Phoenix_Init(reader))
@@ -1202,10 +1254,12 @@ static int32_t sc8in1_init(struct s_reader *reader)
 		rdr_log(reader, "ERROR: Phoenix_Init returns error");
 		Phoenix_Close(reader);
 		cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
+		SAFE_MUTEX_UNLOCK(&crdr_data->lifecycle_mutex);
 		return ERROR;
 	}
 	int32_t ret = Sc8in1_Init(reader);
 	cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
+	SAFE_MUTEX_UNLOCK(&crdr_data->lifecycle_mutex);
 	if(ret)
 	{
 		rdr_log(reader, "ERROR: Sc8in1_Init returns error");
@@ -1217,9 +1271,12 @@ static int32_t sc8in1_init(struct s_reader *reader)
 static int32_t sc8in1_close(struct s_reader *reader)
 {
 	struct sc8in1_data *crdr_data = reader->crdr_data;
+	if(!crdr_data) { return OK; }
+	SAFE_MUTEX_LOCK(&crdr_data->lifecycle_mutex);
 	cs_writelock(__func__, &crdr_data->sc8in1_lock);
 	int32_t retval = Sc8in1_Close(reader);
 	cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
+	SAFE_MUTEX_UNLOCK(&crdr_data->lifecycle_mutex);
 	if(retval == ERROR)
 		{ return ERROR; }
 	return OK;

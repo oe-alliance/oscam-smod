@@ -39,7 +39,7 @@ struct s_log
 	uint8_t header_date_offset;
 	uint8_t header_time_offset;
 	uint8_t header_info_offset;
-	int8_t direct_log;
+	bool statistics_log;
 	int8_t cl_typ;
 	char *cl_usr;
 	char *cl_text;
@@ -113,17 +113,16 @@ void cs_reopen_log(void)
 	}
 }
 
-static void cs_write_log(char *txt, int8_t do_flush, uint8_t hdr_date_offset, uint8_t hdr_time_offset)
+static void cs_write_log(char *txt, int8_t do_flush, uint8_t hdr_date_offset, uint8_t hdr_time_offset, bool statistics_log)
 {
-	// filter out entries with leading 's' and forward to statistics
-	if(txt[hdr_date_offset] == 's')
+	if(statistics_log)
 	{
 		if(fps)
 		{
 			switch_log(cfg.usrfile, &fps, cs_init_statistics);
 			if(fps)
 			{
-				fputs(txt + hdr_date_offset + 1, fps); // remove the leading 's' and write to file
+				fputs(txt + hdr_date_offset, fps);
 				if(do_flush) { fflush(fps); }
 			}
 		}
@@ -180,16 +179,16 @@ static void log_list_add(struct s_log *log)
 	{
 		NULLFREE(log->txt);
 		NULLFREE(log);
-		cs_write_log("-------------> Too much data in log_list, dropping log message.\n", 1, 0, 0);
+		cs_write_log("-------------> Too much data in log_list, dropping log message.\n", 1, 0, 0, false);
 	}
 	SAFE_COND_SIGNAL_NOLOG(&log_thread_sleep_cond);
 }
 
-static void cs_write_log_int(char *txt)
+static void cs_write_statistics(char *txt)
 {
 	if(exit_oscam == 1)
 	{
-		cs_write_log(txt, 1, 0, 0);
+		cs_write_log(txt, 1, 0, 0, true);
 	}
 	else
 	{
@@ -204,7 +203,7 @@ static void cs_write_log_int(char *txt)
 		}
 		log->txt = newtxt;
 		log->header_len = 0;
-		log->direct_log = 1;
+		log->statistics_log = true;
 		log_list_add(log);
 	}
 }
@@ -238,7 +237,7 @@ int32_t cs_open_logfiles(void)
 	// according to syslog docu: calling closelog is not necessary and calling openlog multiple times is safe
 	// We use openlog to set the default syslog settings so that it's possible to allow switching syslog on and off
 	openlog(syslog_ident, LOG_NDELAY | LOG_PID, LOG_DAEMON);
-	cs_log(">> OSCam << cardserver %s, version " CS_VERSION ", build r" CS_SVN_VERSION " (" CS_TARGET ")", starttext);
+	cs_log(">> OSCam << cardserver %s, version " CS_VERSION "@" CS_GIT_COMMIT " (" CS_TARGET ")", starttext);
 
 	return (fp <= (FILE *)0);
 }
@@ -253,10 +252,7 @@ LLIST *log_history = NULL;
 */
 void cs_reinit_loghist(uint32_t size)
 {
-	if(cfg.loghistorylines != size)
-	{
-		cfg.loghistorylines = size;
-	}
+	cfg.loghistorylines = size;
 }
 #endif
 
@@ -270,7 +266,7 @@ static uint8_t get_log_header(char *txt, int32_t txt_size, uint8_t* hdr_logcount
 	int32_t tmp;
 
 	cs_ftime(&log_ts);
-	time_t walltime = cs_walltime(&log_ts);
+	time_t walltime = log_ts.time;
 	localtime_r(&walltime, &lt);
 
 	tmp = snprintf(txt, txt_size, "[LOG000]%04d/%02d/%02d %02d:%02d:%02d %08X %c ",
@@ -386,7 +382,7 @@ static void write_to_log(char *txt, struct s_log *log, int8_t do_flush)
 	if (!cs_strncat(txt, "\n", LOG_BUF_SIZE)) {
 		cs_log("FIXME!");
 	}
-	cs_write_log(txt, do_flush, log->header_date_offset, log->header_time_offset);
+	cs_write_log(txt, do_flush, log->header_date_offset, log->header_time_offset, false);
 
 #if defined(WEBIF) || defined(MODULE_MONITOR)
 	if(!exit_oscam && cfg.loghistorylines && log_history)
@@ -480,7 +476,7 @@ static void write_to_log_int(char *txt, uint8_t header_len, uint8_t hdr_logcount
 	log->header_date_offset = hdr_date_offset;
 	log->header_time_offset = hdr_time_offset;
 	log->header_info_offset = hdr_info_offset;
-	log->direct_log = 0;
+	log->statistics_log = false;
 	struct s_client *cl = cur_client();
 	log->cl_usr = "";
 
@@ -696,31 +692,29 @@ void cs_statistics(struct s_client *client)
 			}
 		}
 
-		/* statistics entry start with 's' to filter it out on other end of pipe
-		 * so we can use the same Pipe as Log
-		 */
-		snprintf(buf, sizeof(buf), "s%02d.%02d.%02d %02d:%02d:%02d %3.1f %s %s %d %d %d %d %d %d %d %ld %ld %02d:%02d:%02d %s %04X@%06X:%04X %s\n",
-				 lt.tm_mday, lt.tm_mon + 1, lt.tm_year % 100,
-				 lt.tm_hour, lt.tm_min, lt.tm_sec, cwps,
-				 client->account->usr,
-				 cs_inet_ntoa(client->ip),
-				 client->port,
-				 client->cwfound,
-				 client->cwcache,
-				 client->cwnot,
-				 client->cwignored,
-				 client->cwtout,
-				 client->cwtun,
-				 client->login,
-				 client->last,
-				 fullhours, mins, secs,
-				 get_module(client)->desc,
-				 client->last_caid,
-				 client->last_provid,
-				 client->last_srvid,
-				 channame);
+		/* Statistics retain their fixed file format and explicit queue routing. */
+		snprintf(buf, sizeof(buf), "%02d.%02d.%02d %02d:%02d:%02d %3.1f %s %s %d %d %d %d %d %d %d %" PRId64 " %" PRId64 " %02d:%02d:%02d %s %04X@%06X:%04X %s\n",
+				lt.tm_mday, lt.tm_mon + 1, lt.tm_year % 100,
+				lt.tm_hour, lt.tm_min, lt.tm_sec, cwps,
+				client->account->usr,
+				cs_inet_ntoa(client->ip),
+				client->port,
+				client->cwfound,
+				client->cwcache,
+				client->cwnot,
+				client->cwignored,
+				client->cwtout,
+				client->cwtun,
+				(int64_t)client->login,
+				(int64_t)client->last,
+				fullhours, mins, secs,
+				get_module(client)->desc,
+				client->last_caid,
+				client->last_provid,
+				client->last_srvid,
+				channame);
 
-		cs_write_log_int(buf);
+		cs_write_statistics(buf);
 	}
 }
 
@@ -739,8 +733,8 @@ void log_list_thread(void)
 			int8_t do_flush = ll_count(log_list) == 0; // flush on writing last element
 
 			cs_strncpy(buf, log->txt, LOG_BUF_SIZE);
-			if(log->direct_log)
-				{ cs_write_log(buf, do_flush, log->header_date_offset, log->header_time_offset); }
+			if(log->statistics_log)
+				{ cs_write_log(buf, do_flush, log->header_date_offset, log->header_time_offset, true); }
 			else
 				{ write_to_log(buf, log, do_flush); }
 			NULLFREE(log->txt);
@@ -762,6 +756,10 @@ static void init_syslog_socket(void)
 		if ((syslog_socket = socket(DEFAULT_AF, SOCK_DGRAM, IPPROTO_UDP)) == -1)
 		{
 			perror("Socket create error!");
+		}
+		else
+		{
+			set_socket_dualstack(syslog_socket); // the syslog host may have an IPv4 address
 		}
 
 		memset((char *) &syslog_addr, 0, sizeof(syslog_addr));
@@ -802,8 +800,12 @@ int32_t cs_init_log(void)
 
 	if(cfg.initial_debuglevel > 0)
 	{
+#ifndef WITH_DEBUG
+		cs_log("*** Warning: Debug Support not compiled in ***");
+#else
 		cs_dblevel = cfg.initial_debuglevel;
 		cs_log("debug_level=%d", cs_dblevel);
+#endif
 	}
 
 	return rc;

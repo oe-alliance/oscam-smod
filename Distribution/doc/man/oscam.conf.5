@@ -10,9 +10,9 @@ section is \fIrequired\fR. All other sections are optional.
 .SS "The [global] section"
 
 .PP
-\fBnice\fP = \fB-20\fP..\fB+20\fP
+\fBnice\fP = \fB-20\fP..\fB+20\fP|\fB99\fP
 .RS 3n
-system priority, default:99
+system priority (\fB99\fP = do not change system priority; applied at startup, restart required), default:99
 .RE
 .PP
 \fBpidfile\fP = \fBfilename\fP
@@ -224,14 +224,15 @@ bind service to specified IP address, default:none
 .PP
 \fBbindwait\fP = \fBseconds\fP
 .RS 3n
-value to wait for bind request to complete, default:120
+seconds to retry if a listener bind request fails transiently (\fB0\fP = try once without retrying; applied at startup, restart required; valid: 0..99999), default:120
 .RE
 .PP
 \fBnetprio\fP = \fB0\fP|\fB1\fP|\fB2\fP|\fB3\fP|\fB4\fP|\fB5\fP|\fB6\fP|\fB7\fP|\fB8\fP|\fB9\fP|\fB10\fP|\fB11\fP|\fB12\fP|\fB13\fP|\fB14\fP|\fB15\fP|\fB16\fP|\fB17\fP|\fB18\fP|\fB19\fP|\fB20\fP
 .RS 3n
 value for network priority:
-IPP value will be applied to SO_PRIORITY (system internal prioritization)
-DSCP value will be applied to IP_TOS/IPV6_TCLASS (the TOS field in the IP packet header)
+IPP value will be applied to SO_PRIORITY (system internal prioritization; Linux only, IPP=7 requires CAP_NET_ADMIN)
+DSCP value will be applied to IP_TOS/IPV6_TCLASS (the TOS/Traffic Class field in the IP packet header)
+Applies to newly created sockets (restart or reconnect required for existing connections)
 
    \fB0\fP = IPP=0; DSCP=CS0 (default)
    \fB1\fP = IPP=1; DSCP=CS1
@@ -554,6 +555,11 @@ path for oscam.js javascript, default:none
 status refresh in seconds, default:none
 .RE
 .PP
+\fBhttpmaxrequestsize\fP = \fBbytes\fP
+.RS 3n
+maximum accepted HTTP request size for WebIF, minimum:1024, default:102400
+.RE
+.PP
 \fBhttphideidleclients\fP = \fB0\fP|\fB1\fP
 .RS 3n
 1 = enables hiding clients after idle time set in parameter \fBhideclient_to\fP, default:0
@@ -577,12 +583,12 @@ column), default:none
 .PP
 \fBhttpscript\fP = \fBpath\fP
 .RS 3n
-path to an executable script which you wish to start from web interface, default:none
+path to directory containing executable scripts (.sh or .script) which you wish to start from web interface, default:none
 .RE
 .PP
 \fBhttpallowed\fP = \fBIP address\fP|\fBIP address range\fP[,\fBIP address\fP|\fBIP address range]\fP...
 .RS 3n
-http web interface connections allowed, default:127.0.0.1,192.168.0.0-192.168.255.255,10.0.0.0-10.255.255.255,::1
+http web interface connections allowed, default:127.0.0.1,192.168.0.0-192.168.255.255,10.0.0.0-10.255.255.255,172.16.0.0-172.31.255.255,::1
 
  example: httpallowed = 127.0.0.1,192.168.0.0-192.168.255.255
 .RE
@@ -1135,6 +1141,11 @@ Create file /tmp/.pauseoscam to pause DVB API, e.g. if STB goes into standby and
 TCP/IP port for SAT IP clients, filtering has to be done on client site, 0 = disabled, default:0
 .RE
 .PP
+\fBserverip\fP = \fBIP address\fP
+.RS 3n
+bind service to specified IP address, default:none
+.RE
+.PP
 \fBuser\fP = \fBusername\fP
 .RS 3n
 user name for DVB API client, default:anonymous
@@ -1229,6 +1240,14 @@ mode of provider, channel name and service type auto detection via SDT:
 \fBwrite_sdt_prov\fP = \fB0\fP|\fB1\fP
 .RS 3n
 mode writing provider name into \fBoscam.srvid2\fR file:
+
+ \fB0\fP = disabled (default)
+ \fB1\fP = enabled
+.RE
+.PP
+\fBdemuxer_fix\fP = \fB0\fP|\fB1\fP
+.RS 3n
+try fixing audio/video sync errors:
 
  \fB0\fP = disabled (default)
  \fB1\fP = enabled

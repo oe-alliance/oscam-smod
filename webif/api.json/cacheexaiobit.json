@@ -10,7 +10,7 @@
     "push":"##PUSH##",
     "pushlg":"##PUSHLG##",
     "got":"##GOT##",
-    "gotlg":"GOTLG",
+    "gotlg":"##GOTLG##",
     "cwinfo":"##CWCINFO##",
     "hit":"##HIT##",
     "err":"##ERR##",

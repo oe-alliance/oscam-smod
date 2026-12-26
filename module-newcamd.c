@@ -196,7 +196,7 @@ static int32_t send_sid_list(void)
 
 	//memset(mbuf, 0, sizeof(mbuf)); // not nessesery
 
-	for(nr = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, nr++)
+	for(nr = 0, sidtab = cfg.sidtab; sidtab && nr < MAX_SIDBITS; sidtab = sidtab->next, nr++)
 	{
 		if((cl->sidtabs.no & ((SIDTABBITS)1 << nr)) && (sidtab->num_caid | sidtab->num_provid | sidtab->num_srvid))
 		{
@@ -265,20 +265,103 @@ static int32_t send_sid_list(void)
 	return sid_num;
 }
 
-static int32_t network_message_receive(int32_t handle, uint16_t *netMsgId, uint8_t *buffer,
-										uint8_t *deskey, comm_type_t commType)
+#define NCD_FRAME_TIMEOUT_SEC 10
+
+static int32_t newcamd_remaining_ms(const struct timespec *deadline)
 {
-	int32_t len, ncd_off, msgid;
+	struct timespec now;
+	if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+	{
+		return -1;
+	}
+	int64_t remaining = (int64_t)(deadline->tv_sec - now.tv_sec) * 1000
+		+ (deadline->tv_nsec - now.tv_nsec) / 1000000;
+	if(remaining <= 0)
+	{
+		return 0;
+	}
+	return (remaining > INT32_MAX) ? INT32_MAX : (int32_t)remaining;
+}
+
+static int32_t newcamd_recv_exact(int32_t handle, uint8_t *buf, size_t len, const struct timespec *deadline)
+{
+	size_t off = 0;
+#ifdef MSG_DONTWAIT
+	const int32_t recv_flags = MSG_DONTWAIT;
+#else
+	const int32_t recv_flags = 0;
+#endif
+
+	while(off < len)
+	{
+		int32_t remaining = newcamd_remaining_ms(deadline);
+		if(remaining <= 0)
+		{
+			errno = ETIMEDOUT;
+			return -1;
+		}
+
+		struct pollfd pfd = { .fd = handle, .events = POLLIN | POLLPRI };
+		int32_t prc = poll(&pfd, 1, remaining);
+		if(prc < 0)
+		{
+			if(errno == EINTR || errno == EAGAIN)
+			{
+				continue;
+			}
+			return -1;
+		}
+		if(prc == 0)
+		{
+			errno = ETIMEDOUT;
+			return -1;
+		}
+		if(pfd.revents & (POLLERR | POLLNVAL))
+		{
+			return -1;
+		}
+
+		ssize_t n = cs_recv(handle, buf + off, len - off, recv_flags);
+		if(n > 0)
+		{
+			off += (size_t)n;
+			continue;
+		}
+		if(n == 0)
+		{
+			return (off == 0) ? 0 : -1;
+		}
+		if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+		{
+			continue;
+		}
+		return -1;
+	}
+
+	return (int32_t)off;
+}
+
+static int32_t network_message_receive(int32_t handle, uint16_t *netMsgId, uint8_t *buffer,
+										int32_t bufsize, uint8_t *deskey, comm_type_t commType)
+{
+	int32_t len, body_len, ncd_off, msgid;
 	uint8_t netbuf[CWS_NETMSGSIZE];
 	int32_t returnLen;
+	struct timespec deadline;
 	struct s_client *cl = cur_client();
 
-	if(!buffer || handle < 0)
+	if(!buffer || bufsize < 5 || handle < 0)
 	{
 		return -1;
 	}
 
-	len = cs_recv(handle, netbuf, 2, 0);
+	if(clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+	{
+		return -1;
+	}
+	deadline.tv_sec += NCD_FRAME_TIMEOUT_SEC;
+
+	len = newcamd_recv_exact(handle, netbuf, 2, &deadline);
 
 	cs_log_dbg(D_CLIENT, "nmr(): len=%d, errno=%d", len, (len == -1) ? errno : 0);
 
@@ -314,22 +397,23 @@ static int32_t network_message_receive(int32_t handle, uint16_t *netMsgId, uint8
 		return -1;
 	}
 
-	if(((netbuf[0] << 8) | netbuf[1]) > CWS_NETMSGSIZE - 2)
+	body_len = (netbuf[0] << 8) | netbuf[1];
+	if(body_len == 0 || body_len > CWS_NETMSGSIZE - 2)
 	{
-		cs_log_dbg(D_CLIENT, "nmr: received data len=%d longer than CWS_NETMSGSIZE=%d",
-					((netbuf[0] << 8) | netbuf[1]), CWS_NETMSGSIZE);
+		cs_log_dbg(D_CLIENT, "nmr: received invalid data len=%d (max=%d)",
+					body_len, CWS_NETMSGSIZE - 2);
 		cs_log_dbg(D_CLIENT, "nmr: 1 return -1");
 		return -1;
 	}
 
-	len = cs_recv(handle, netbuf + 2, (netbuf[0] << 8) | netbuf[1], 0);
+	len = newcamd_recv_exact(handle, netbuf + 2, (size_t)body_len, &deadline);
 	if(!len)
 	{
 		cs_log_dbg(D_CLIENT, "nmr: 2 return 0");
 		return 0;
 	}
 
-	if(len != ((netbuf[0] << 8) | netbuf[1]))
+	if(len != body_len)
 	{
 		cs_log_dbg(D_CLIENT, "nmr: 2 return -1");
 		return -1;
@@ -420,6 +504,12 @@ static int32_t network_message_receive(int32_t handle, uint16_t *netMsgId, uint8
 			break;
 	}
 
+	if(returnLen > bufsize - 2)
+	{
+		cs_log_dbg(D_CLIENT, "nmr: output len=%d exceeds buffer size=%d", returnLen + 2, bufsize);
+		return -1;
+	}
+
 	memcpy(buffer + 2, netbuf + (8 + ncd_off), returnLen);
 	return returnLen + 2;
 }
@@ -441,7 +531,7 @@ static int32_t network_cmd_no_data_receive(int32_t handle, uint16_t *netMsgId, u
 {
 	uint8_t buffer[CWS_NETMSGSIZE];
 
-	if(network_message_receive(handle, netMsgId, buffer, deskey, commType) != 3 + 2)
+	if(network_message_receive(handle, netMsgId, buffer, sizeof(buffer), deskey, commType) != 3 + 2)
 	{
 		return -1;
 	}
@@ -503,7 +593,14 @@ static int32_t connect_newcamd_server(void)
 
 	// 2. Get init sequence
 	cl->ncd_msgid = 0;
-	if(read(handle, keymod, sizeof(keymod)) != sizeof(keymod))
+	struct timespec deadline;
+	if(clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+	{
+		network_tcp_connection_close(cl->reader, "connect error");
+		return -2;
+	}
+	deadline.tv_sec += NCD_FRAME_TIMEOUT_SEC;
+	if(newcamd_recv_exact(handle, keymod, sizeof(keymod), &deadline) != (int32_t)sizeof(keymod))
 	{
 		cs_log("server does not return 14 bytes");
 		network_tcp_connection_close(cl->reader, "connect error");
@@ -552,7 +649,7 @@ static int32_t connect_newcamd_server(void)
 	nc_des_login_key_get(cl->reader->ncd_key, passwdcrypt, cs_strlen((char *)passwdcrypt), key);
 	network_cmd_no_data_send(handle, &cl->ncd_msgid, MSG_CARD_DATA_REQ, key, COMMTYPE_CLIENT);
 
-	bytes_received = network_message_receive(handle, &cl->ncd_msgid, buf, key, COMMTYPE_CLIENT);
+	bytes_received = network_message_receive(handle, &cl->ncd_msgid, buf, sizeof(buf), key, COMMTYPE_CLIENT);
 	if(bytes_received < 16 || buf[2] != MSG_CARD_DATA)
 	{
 		cs_log("expected MSG_CARD_DATA (%02X), received %02X", MSG_CARD_DATA, buf[2]);
@@ -645,13 +742,13 @@ static int32_t newcamd_send(uint8_t *buf, int32_t ml, uint16_t sid)
 								cl->reader->ncd_skey, COMMTYPE_CLIENT, sid, NULL);
 }
 
-static int32_t newcamd_recv(struct s_client *client, uint8_t *buf, int32_t UNUSED(l))
+static int32_t newcamd_recv(struct s_client *client, uint8_t *buf, int32_t l)
 {
 	int32_t rc, rs;
 
 	if(client->typ == 'c')
 	{
-		rs = network_message_receive(client->udp_fd, &client->ncd_msgid, buf,
+		rs = network_message_receive(client->udp_fd, &client->ncd_msgid, buf, l,
 									client->ncd_skey, COMMTYPE_SERVER);
 	}
 	else
@@ -661,7 +758,7 @@ static int32_t newcamd_recv(struct s_client *client, uint8_t *buf, int32_t UNUSE
 			return (-1);
 		}
 
-		rs = network_message_receive(client->udp_fd, &client->ncd_msgid, buf,
+		rs = network_message_receive(client->udp_fd, &client->ncd_msgid, buf, l,
 									client->reader->ncd_skey, COMMTYPE_CLIENT);
 	}
 
@@ -926,7 +1023,11 @@ static int8_t newcamd_auth_client(IN_ADDR_T ip, uint8_t *deskey)
 	}
 
 	// make random 14 bytes
-	get_random_bytes(buf, 14);
+	if(!get_secure_random_bytes(buf, 14))
+	{
+		cs_log("newcamd: failed to generate cryptographic login seed, closing connection");
+		return -1;
+	}
 
 	// send init sequence
 	send(cl->udp_fd, buf, 14, 0);
@@ -935,8 +1036,11 @@ static int8_t newcamd_auth_client(IN_ADDR_T ip, uint8_t *deskey)
 	cl->ncd_msgid = 0;
 
 	i = process_input(mbuf, sizeof(mbuf), cfg.cmaxidle);
-	if(i > 0)
+	if(i >= 5 && i <= (int32_t)sizeof(mbuf))
 	{
+		uint8_t *payload_end = mbuf + i;
+		uint8_t *usr_end, *pwd_end;
+
 		if(mbuf[2] != MSG_CLIENT_2_SERVER_LOGIN)
 		{
 			cs_log_dbg(D_CLIENT, "expected MSG_CLIENT_2_SERVER_LOGIN (%02X), received %02X",
@@ -944,8 +1048,27 @@ static int8_t newcamd_auth_client(IN_ADDR_T ip, uint8_t *deskey)
 			return -1;
 		}
 
+		if(i < 7)
+		{
+			cs_log_dbg(D_CLIENT, "malformed client login request");
+			return -1;
+		}
+
 		usr = mbuf + 5;
-		pwd = usr + cs_strlen((char *)usr) + 1;
+		usr_end = memchr(usr, '\0', (size_t)(payload_end - usr));
+		if(!usr_end || usr_end + 1 >= payload_end)
+		{
+			cs_log_dbg(D_CLIENT, "malformed client login request");
+			return -1;
+		}
+
+		pwd = usr_end + 1;
+		pwd_end = memchr(pwd, '\0', (size_t)(payload_end - pwd));
+		if(!pwd_end)
+		{
+			cs_log_dbg(D_CLIENT, "malformed client login request");
+			return -1;
+		}
 	}
 	else
 	{
@@ -1459,6 +1582,11 @@ static void newcamd_report_cards(struct s_client *client)
 
 		if(!(rdr->grp & client->grp))
 		{
+			char rdr_grp[CS_GROUP_FMT_LEN], cl_grp[CS_GROUP_FMT_LEN];
+			cs_log_dbg(D_CLIENT, "newcamd: skip reader %s by group filter (reader=%s, client=%s)",
+				rdr->label,
+				cs_fmt_group(rdr_grp, sizeof(rdr_grp), rdr->grp),
+				cs_fmt_group(cl_grp, sizeof(cl_grp), client->grp));
 			continue; // test - skip unaccesible readers
 		}
 
@@ -1521,7 +1649,7 @@ static void newcamd_report_cards(struct s_client *client)
 	if(cfg.sidtab && client->account)
 	{
 		struct s_sidtab *ptr;
-		for(j = 0, ptr = cfg.sidtab; ptr; ptr = ptr->next, j++)
+		for(j = 0, ptr = cfg.sidtab; ptr && j < MAX_SIDBITS; ptr = ptr->next, j++)
 		{
 			if(client->account->sidtabs.ok & ((SIDTABBITS)1 << j))
 			{
@@ -1698,12 +1826,10 @@ void newcamd_idle(void)
 
 int32_t newcamd_client_init(struct s_client *client)
 {
-	char ptxt[1] = { "\0" };
-
 	client->ncd_proto = client->reader->ncd_proto;
 
-	cs_log("proxy %s:%d newcamd52%d (fd=%d%s)", client->reader->device, client->reader->r_port,
-			(client->reader->ncd_proto == NCD_525) ? 5 : 4, client->udp_fd, ptxt);
+	cs_log("proxy %s:%d newcamd52%d (fd=%d)", client->reader->device, client->reader->r_port,
+			(client->reader->ncd_proto == NCD_525) ? 5 : 4, client->udp_fd);
 
 	// try to connect. ignore possible failures
 	// idle reconnect (tcp_ito = -1) will trigger an additional connect anyway

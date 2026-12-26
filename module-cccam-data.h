@@ -125,7 +125,7 @@ struct cc_card
 	uint32_t origin_id;
 	cc_card_type card_type;
 	struct s_sidtab *sidtab; // pointer to sidtab entry if card_type = CT_CARD_BY_SERVICE
-	uint64_t grp;
+	group_t		grp;
 	uint8_t rdr_reshare;
 	SIDTABBITS sidtabno;
 	time_t timeout;
@@ -234,7 +234,7 @@ struct cc_data
 	// multics detection
 	int8_t multics_mode;
 	int8_t multics_version[2];
-	
+
 	// stats:
 	int32_t num_hop1;
 	int32_t num_hop2;

@@ -1,6 +1,6 @@
 /*
  * OSCam WebIf pages generator
- * Copyright (C) 2013-2015 Unix Solutions Ltd.
+ * Copyright (C) 2013 Unix Solutions Ltd.
  *
  * Authors: Georgi Chorbadzhiyski (gf@unixsol.org)
  *
@@ -31,9 +31,11 @@
 #include <inttypes.h>
 #include <libgen.h>
 
-#define USE_COMPRESSION 1
-
+#include "../config.h"
+#ifdef WITH_COMPRESS_WEBIF
 #include "../minilzo/minilzo.h"
+#define USE_COMPRESSION 1
+#endif
 
 #define MAX_TEMPLATES 512
 static char *index_filename = "pages_index.txt";
@@ -96,17 +98,29 @@ static void readfile(const char *filename, uint8_t **data, size_t *data_len)
 	if(fd < 0)
 		{ die("open(%s): %s\n", filename, strerror(errno)); }
 	*data_len = sb.st_size;
-	*data = malloc(*data_len);
+	*data = malloc(*data_len + 1);
 	if(!*data)
-		{ die("%s(%s): can't alloc %zd bytes\n", __func__, filename, *data_len); }
-	if(read(fd, *data, *data_len) < 0)
-		{ die("read(%d, %zd): %s\n", fd, *data_len, strerror(errno)); }
+		{ die("%s(%s): can't alloc %zd bytes\n", __func__, filename, *data_len + 1); }
+	size_t total = 0;
+	while(total < *data_len)
+	{
+		ssize_t r = read(fd, *data + total, *data_len - total);
+		if(r < 0)
+		{
+			if(errno == EINTR) { continue; }
+			die("read(%d, %zd): %s\n", fd, *data_len, strerror(errno));
+		}
+		if(r == 0) { break; }
+		total += (size_t)r;
+	}
+	*data_len = total;
+	(*data)[total] = '\0';
 	close(fd);
 }
 
 static bool is_text(char *filename)
 {
-	char *ext = strchr(basename(filename), '.');
+	char *ext = strrchr(basename(filename), '.');
 	if(ext)
 	{
 		ext++;
@@ -122,7 +136,7 @@ static bool is_text(char *filename)
 
 static uint8_t mime_type_from_filename(char *filename)
 {
-	char *ext = strchr(basename(filename), '.');
+	char *ext = strrchr(basename(filename), '.');
 	if(ext)
 	{
 		ext++;
@@ -133,6 +147,33 @@ static uint8_t mime_type_from_filename(char *filename)
 		else if(strcmp(ext, "jpg") == 0) { return 4; }
 	}
 	return 0;
+}
+
+static bool is_symbol_defined(const char *defined, const char *sym)
+{
+	const char *p = defined;
+	size_t sym_len;
+	if(!defined || !sym || !sym[0])
+		{ return false; }
+	sym_len = strlen(sym);
+	while(*p)
+	{
+		const char *line_start;
+		size_t line_len;
+		while(*p && isspace((unsigned char)*p))
+			{ p++; }
+		if(!*p)
+			{ break; }
+		line_start = p;
+		while(*p && *p != '\n' && *p != '\r')
+			{ p++; }
+		line_len = (size_t)(p - line_start);
+		while(line_len > 0 && isspace((unsigned char)line_start[line_len - 1]))
+			{ line_len--; }
+		if(line_len == sym_len && memcmp(line_start, sym, sym_len) == 0)
+			{ return true; }
+	}
+	return false;
 }
 
 static void parse_index_file(char *filename)
@@ -156,10 +197,10 @@ static void parse_index_file(char *filename)
 		{
 			while(line[pos] == ' ' || line[pos] == '\t')  // Skip white space
 				{ pos++; }
-			if(line[pos] == '\n')
+			if(line[pos] == '\n' || line[pos] == '\r' || line[pos] == '\0')
 				{ break; }
 			int start = pos;
-			while(line[pos] != ' ' && line[pos] != '\t' && line[pos] != '\n')  // Data
+			while(line[pos] != ' ' && line[pos] != '\t' && line[pos] != '\n' && line[pos] != '\r' && line[pos] != '\0')  // Data
 				{ pos++; }
 			switch(++field)
 			{
@@ -184,19 +225,21 @@ static void parse_index_file(char *filename)
 
 		if(deps && strlen(deps) && is_defined){
 			if(strstr(deps, ",")){
-				int i,def_found=0;
+				int def_found=0;
 				char *ptr, *saveptr1 = NULL;
 				char *deps_sep = strdup(deps);
-	 			for(i = 0, ptr = strtok_r(deps_sep, ",", &saveptr1); ptr; ptr = strtok_r(NULL, ",", &saveptr1), i++)
-	 			{
-					if(strstr((char *)is_defined, ptr))
-	 					{ def_found = 1; }
-	 			}
+				if(!deps_sep)
+					{ die("strdup failed\n"); }
+				for(ptr = strtok_r(deps_sep, ",", &saveptr1); ptr; ptr = strtok_r(NULL, ",", &saveptr1))
+				{
+					if(is_symbol_defined((const char *)is_defined, ptr))
+						{ def_found = 1; }
+				}
 				free(deps_sep);
 				if(!def_found)
 					{ continue; }
 			}
-			else if( !strstr((char *)is_defined, deps))
+			else if(!is_symbol_defined((const char *)is_defined, deps))
 				{ continue; }
 		}
 		if(!strlen(ident) || !strlen(file))
@@ -224,6 +267,7 @@ static void parse_index_file(char *filename)
 		}
 	}
 	fclose(f);
+	free(is_defined);
 }
 
 static void print_template(int tpl_idx)
@@ -470,9 +514,10 @@ int main(void)
 	int r = lzo1x_1_compress(data, in_len, out, &out_len, wrkmem);
 	if(r == LZO_E_OK)
 	{
-		printf("GEN\tCompressed %lu template bytes into %lu bytes. %ld saved bytes (%.2f%%).\n",
-			   (unsigned long)in_len, (unsigned long)out_len,
-			   (long)in_len - (long)out_len, 100 - ((float)out_len / in_len) * 100);
+		int64_t saved_bytes = (int64_t)in_len - (int64_t)out_len;
+		printf("GEN\tCompressed %lu template bytes into %lu bytes. %" PRId64 " saved bytes (%.2f%%).\n",
+				(unsigned long)in_len, (unsigned long)out_len,
+				saved_bytes, 100 - ((float)out_len / in_len) * 100);
 	}
 	else
 	{

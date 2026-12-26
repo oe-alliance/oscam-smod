@@ -59,58 +59,36 @@ static int8_t monitor_auth_client(char *usr, char *pwd)
 	{
 		if(account->monlvl && streq(usr, account->usr) && streq(pwd, account->pwd))
 		{
-			module_data->auth = 1;
 			break;
 		}
 	}
-	if(!module_data->auth)
+	if(!account)
 	{
 		cs_auth_client(cur_cl, (struct s_auth *)0, "invalid account");
 		return -1;
 	}
 	if(cs_auth_client(cur_cl, account, NULL))
 		{ return -1; }
+	module_data->auth = 1;
 	return 0;
 }
 
-static int32_t secmon_auth_client(uint8_t *ucrc)
+static struct s_auth *secmon_find_account(const uint8_t *ucrc, struct aes_keys *aes_keys)
 {
-	uint32_t crc;
+	uint32_t crc = b2i(4, ucrc);
 	struct s_auth *account;
-	struct s_client *cur_cl = cur_client();
-	struct monitor_data *module_data = cur_cl->module_data;
 	uint8_t md5tmp[MD5_DIGEST_LENGTH];
 
-	if(module_data->auth)
+	for(account = cfg.account; account; account = account->next)
 	{
-		int32_t s = memcmp(module_data->ucrc, ucrc, 4);
-		if(s)
-			{ cs_log("wrong user-crc or garbage !?"); }
-		return !s;
-	}
-
-	cur_cl->crypted = 1;
-	crc = (ucrc[0] << 24) | (ucrc[1] << 16) | (ucrc[2] << 8) | ucrc[3];
-
-	for(account = cfg.account; (account) && (!module_data->auth); account = account->next)
-	{
-			if((account->monlvl) &&
-				(crc == crc32(0L, MD5((uint8_t *)account->usr, cs_strlen(account->usr), md5tmp), MD5_DIGEST_LENGTH)))
+		if(account->monlvl &&
+			crc == crc32(0L, MD5((uint8_t *)account->usr, cs_strlen(account->usr), md5tmp), MD5_DIGEST_LENGTH))
 		{
-			memcpy(module_data->ucrc, ucrc, 4);
-			aes_set_key(&module_data->aes_keys, (char *)MD5((uint8_t *)ESTR(account->pwd), cs_strlen(ESTR(account->pwd)), md5tmp));
-			if(cs_auth_client(cur_cl, account, NULL))
-				{ return -1; }
-			module_data->auth = 1;
+			aes_set_key(aes_keys, (char *)MD5((uint8_t *)ESTR(account->pwd), cs_strlen(ESTR(account->pwd)), md5tmp));
+			return account;
 		}
 	}
-
-	if(!module_data->auth)
-	{
-		cs_auth_client(cur_cl, (struct s_auth *)0, "invalid user");
-		return -1;
-	}
-	return module_data->auth;
+	return NULL;
 }
 
 int32_t monitor_send_idx(struct s_client *cl, char *txt)
@@ -146,52 +124,88 @@ int32_t monitor_send_idx(struct s_client *cl, char *txt)
 static int32_t monitor_recv(struct s_client *client, uint8_t *buf, int32_t UNUSED(buflen))
 {
 	int32_t n = recv_from_udpipe(buf);
-	if(!n)
-		{ return buf[0] = 0; }
+	if(n <= 0)
+		{ return -1; }
 	if(!client->module_data && !cs_malloc(&client->module_data, sizeof(struct monitor_data)))
-		{ return 0; }
+		{ return -1; }
+	struct monitor_data *module_data = client->module_data;
 	if(buf[0] == '&')
 	{
 		int32_t bsize;
-		if(n < 21) // 5+16 is minimum
+		struct s_auth *account = NULL;
+
+		if(module_data->auth && !client->crypted)
+			{ return -1; }
+		if(n < 21 || ((n - 5) & 15)) // 5-byte header + full 16-byte AES blocks
 		{
-			cs_log("packet too small!");
-			return buf[0] = 0;
+			cs_log(n < 21 ? "packet too small!" : "packet-size mismatch !");
+			if(!module_data->auth)
+				{ cs_disconnect_client(client); }
+			return -1;
 		}
-		int32_t res = secmon_auth_client(buf + 1);
-		if(res == -1)
+		if(module_data->auth)
 		{
-			cs_disconnect_client(client);
-			return 0;
+			if(memcmp(module_data->ucrc, buf + 1, 4))
+			{
+				cs_log("wrong user-crc or garbage !?");
+				return -1;
+			}
 		}
-		if(!res)
+		else
 		{
-			return buf[0] = 0;
+			account = secmon_find_account(buf + 1, &module_data->aes_keys);
+			if(!account)
+			{
+				client->crypted = 1;
+				cs_auth_client(client, (struct s_auth *)0, "invalid user");
+				cs_disconnect_client(client);
+				return -1;
+			}
 		}
-		struct monitor_data *module_data = client->module_data;
 		aes_decrypt(&module_data->aes_keys, buf + 5, 16);
 		bsize = boundary(4, buf[9] + 5) + 5;
 		if(n < bsize)
 		{
 			cs_log("packet-size mismatch !");
-			return buf[0] = 0;
+			if(!module_data->auth)
+				{ cs_disconnect_client(client); }
+			return -1;
 		}
 		aes_decrypt(&module_data->aes_keys, buf + 21, n - 21);
 		uint8_t tmp[10];
 		if(memcmp(buf + 5, i2b_buf(4, crc32(0L, buf + 10, n - 10), tmp), 4))
 		{
 			cs_log("CRC error ! wrong password ?");
-			return buf[0] = 0;
+			if(!module_data->auth)
+			{
+				client->crypted = 1;
+				cs_auth_client(client, (struct s_auth *)0, "invalid password");
+				cs_disconnect_client(client);
+			}
+			return -1;
+		}
+		if(!module_data->auth)
+		{
+			client->crypted = 1;
+			if(cs_auth_client(client, account, NULL))
+			{
+				cs_disconnect_client(client);
+				return -1;
+			}
+			memcpy(module_data->ucrc, buf + 1, 4);
+			module_data->auth = 1;
 		}
 		n = buf[9];
 		memmove(buf, buf + 10, n);
 	}
 	else
 	{
+		if(client->crypted)
+			{ return -1; }
 		if(monitor_check_ip() == -1)
 		{
 			cs_disconnect_client(client);
-			return 0;
+			return -1;
 		}
 	}
 	buf[n] = '\0';
@@ -256,7 +270,7 @@ static char *monitor_client_info(char id, struct s_client *cl, char *sbuf)
 
 	if(cl)
 	{
-		char ldate[16], ltime[16];
+		char ldate[20], ltime[16];
 		const char *usr;
 		int32_t lsec, isec, con, cau, lrt = - 1;
 		time_t now;
@@ -314,9 +328,9 @@ static char *monitor_client_info(char id, struct s_client *cl, char *sbuf)
 				lrt = cl->cwlastresptime;
 			}
 			localtime_r(&cl->login, &lt);
-			// snprintf(ldate, sizeof(ldate), " %02d.%02d.%02d", lt.tm_mday, lt.tm_mon + 1, lt.tm_year % 100);
 			int32_t cnr = get_threadnum(cl);
-			snprintf(ltime, sizeof(ldate), "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+			snprintf(ldate, sizeof(ldate), " %02d.%02d.%02d", lt.tm_mday, lt.tm_mon + 1, lt.tm_year % 100);
+			snprintf(ltime, sizeof(ltime), "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
 			snprintf(sbuf, 256, "[%c--CCC]%8X|%c|%d|%s|%d|%d|%s|%d|%s|%s|%s|%d|%04X@%06X:%04X|%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d\n",
 					 id, cl->tid, cl->typ, cnr, usr, cau, cl->crypted,
 					 cs_inet_ntoa(cl->ip), cl->port, client_get_proto(cl),
@@ -364,7 +378,7 @@ static void monitor_send_details(char *txt, uint32_t tid)
 static void monitor_send_details_version(void)
 {
 	char buf[256];
-	snprintf(buf, sizeof(buf), "[V-0000]version=%s, build=%s, system=%s\n", CS_VERSION, CS_SVN_VERSION, CS_TARGET);
+	snprintf(buf, sizeof(buf), "[V-0000]version=%s, system=%s\n", CS_VERSION, CS_TARGET);
 	monitor_send_info(buf, 1);
 }
 
@@ -377,7 +391,7 @@ static void monitor_send_keepalive_ack(void)
 
 static void monitor_process_details_master(char *buf, uint32_t pid)
 {
-	snprintf(buf, 256, "Version=%sr%s", CS_VERSION, CS_SVN_VERSION);
+	snprintf(buf, 256, "Version=%s", CS_VERSION);
 	monitor_send_details(buf, pid);
 	snprintf(buf, 256, "System=%s", CS_TARGET);
 	monitor_send_details(buf, pid);
@@ -644,10 +658,10 @@ static void monitor_set_debuglevel(char *flag)
 {
 	if(flag)
 	{
-		cs_dblevel = atoi(flag);
 #ifndef WITH_DEBUG
 		cs_log("*** Warning: Debug Support not compiled in ***");
 #else
+		cs_dblevel = atoi(flag);
 		cs_log("%s debug_level=%d", "all", cs_dblevel);
 #endif
 	}

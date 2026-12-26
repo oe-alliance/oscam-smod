@@ -225,11 +225,10 @@ void chk_cacheex_cwcheck_valuetab(char *lbrlt, CWCHECKTAB *tab)
 void chk_cacheex_hitvaluetab(char *lbrlt, CECSPVALUETAB *tab)
 {
 	//[caid][&mask][@provid][$servid]
-	int32_t i;
 	char *ptr = NULL, *saveptr1 = NULL;
 	cecspvaluetab_clear(tab);
 
-	for(i = 0, ptr = strtok_r(lbrlt, ",", &saveptr1); (ptr); ptr = strtok_r(NULL, ",", &saveptr1), i++)
+	for(ptr = strtok_r(lbrlt, ",", &saveptr1); (ptr); ptr = strtok_r(NULL, ",", &saveptr1))
 	{
 		CECSPVALUETAB_DATA d;
 		memset(&d, 0, sizeof(d));
@@ -268,11 +267,10 @@ void chk_cacheex_hitvaluetab(char *lbrlt, CECSPVALUETAB *tab)
 
 void chk_tuntab(char *tunasc, TUNTAB *ttab)
 {
-	int32_t i;
 	tuntab_clear(ttab);
 	errno = 0;
 	char *caid_ptr, *savecaid_ptr = NULL;
-	for(i = 0, caid_ptr = strtok_r(tunasc, ",", &savecaid_ptr); (caid_ptr); caid_ptr = strtok_r(NULL, ",", &savecaid_ptr), i++)
+	for(caid_ptr = strtok_r(tunasc, ",", &savecaid_ptr); (caid_ptr); caid_ptr = strtok_r(NULL, ",", &savecaid_ptr))
 	{
 		TUNTAB_DATA d;
 		char *srvid_ptr  = strchr(trim(caid_ptr), '.');
@@ -303,7 +301,7 @@ void chk_services(char *labels, SIDTABS *sidtabs)
 	newsidok = newsidno = 0;
 	for(ptr = strtok_r(labels, ",", &saveptr1); ptr; ptr = strtok_r(NULL, ",", &saveptr1))
 	{
-		for(trim(ptr), i = 0, sidtab = cfg.sidtab; sidtab; sidtab = sidtab->next, i++)
+		for(trim(ptr), i = 0, sidtab = cfg.sidtab; sidtab && i < MAX_SIDBITS; sidtab = sidtab->next, i++)
 		{
 			if(!strcmp(sidtab->label, ptr)) { newsidok |= ((SIDTABBITS)1 << i); }
 			if((ptr[0] == '!') && (!strcmp(sidtab->label, ptr + 1))) { newsidno |= ((SIDTABBITS)1 << i); }
@@ -313,7 +311,24 @@ void chk_services(char *labels, SIDTABS *sidtabs)
 	sidtabs->no = newsidno;
 }
 
-void chk_ftab(char *value, FTAB *ftab)
+static bool parse_ftab_plain_caid(char *caid_ptr, uint16_t *out_caid)
+{
+	size_t len = cs_strlen(trim(caid_ptr));
+	if(!len || len > 4)
+		{ return false; }
+
+	errno = 0;
+	uint32_t caid = a2i(caid_ptr, 2);
+	if(!caid || caid > 0xFFFF || errno == EINVAL)
+	{
+		errno = 0;
+		return false;
+	}
+	*out_caid = (uint16_t)caid;
+	return true;
+}
+
+void chk_ftab_ex(char *value, FTAB *ftab, uint32_t flags)
 {
 	ftab_clear(ftab);
 	char *ptr1, *saveptr1 = NULL;
@@ -324,7 +339,25 @@ void chk_ftab(char *value, FTAB *ftab)
 		memset(&d, 0, sizeof(d));
 		char *caid_end_ptr = strchr(ptr1, ':'); // caid_end_ptr + 1 -> headers
 		if(!caid_end_ptr)
+		{
+			if(!(flags & CHK_FTAB_ALLOW_CAID))
+				{ continue; }
+			if(flags & CHK_FTAB_COMMA_CAIDS)
+			{
+				char *caid_ptr, *savecaid_ptr = NULL;
+				for(caid_ptr = strtok_r(ptr1, ",", &savecaid_ptr); caid_ptr; caid_ptr = strtok_r(NULL, ",", &savecaid_ptr))
+				{
+					memset(&d, 0, sizeof(d));
+					if(parse_ftab_plain_caid(caid_ptr, &d.caid))
+						{ ftab_add(ftab, &d); }
+				}
+			}
+			else if(parse_ftab_plain_caid(ptr1, &d.caid))
+			{
+				ftab_add(ftab, &d);
+			}
 			continue;
+		}
 		caid_end_ptr[0] = '\0';
 		d.caid = a2i(ptr1, 4);
 		if (!d.caid || errno == EINVAL)
@@ -347,6 +380,11 @@ void chk_ftab(char *value, FTAB *ftab)
 		if (d.nprids)
 			ftab_add(ftab, &d);
 	}
+}
+
+void chk_ftab(char *value, FTAB *ftab)
+{
+	chk_ftab_ex(value, ftab, 0);
 }
 
 void chk_cltab(char *classasc, CLASSTAB *clstab)
@@ -471,13 +509,13 @@ void chk_port_tab(char *portasc, PTAB *ptab)
 
 void chk_port_camd35_tab(char *portasc, PTAB *ptab)
 {
-	int32_t i, j, nfilts;
+	int32_t i, j;
 	PTAB *newptab;
 	char *ptr1, *ptr2, *ptr4, *provids, *saveptr1 = NULL, *saveptr2 = NULL;
 	if(!cs_malloc(&newptab, sizeof(PTAB)))
 		{ return; }
 
-	for(nfilts = i = 0, ptr1 = strtok_r(portasc, ";", &saveptr1); (i < CS_MAXPORTS) && (ptr1); ptr1 = strtok_r(NULL, ";", &saveptr1), i++)
+	for(i = 0, ptr1 = strtok_r(portasc, ";", &saveptr1); (i < CS_MAXPORTS) && (ptr1); ptr1 = strtok_r(NULL, ";", &saveptr1), i++)
 	{
 		if(!newptab->ports[newptab->nports].ncd && !cs_malloc(&newptab->ports[i].ncd, sizeof(struct ncd_port)))
 			{ break; }
@@ -503,7 +541,6 @@ void chk_port_camd35_tab(char *portasc, PTAB *ptab)
 			newptab->ports[newptab->nports].s_port = atoi(ptr1);
 			if (newptab->ports[newptab->nports].s_port) { newptab->nports++; };
 		}
-		nfilts++;
 	}
 	memcpy(ptab, newptab, sizeof(PTAB));
 	NULLFREE(newptab);
@@ -581,12 +618,13 @@ void chk_ecm_hdr_whitelist(char *value, ECM_HDR_WHITELIST *ecm_hdr_whitelist)
 		{
 			hdr_ptr = trim(hdr_ptr);
 			d.len = cs_strlen(hdr_ptr);
-			if (d.len / 2 > sizeof(d.header))
-				d.len = sizeof(d.header) * 2;
-			if (d.len > 1)
+			if (d.len > 1 && (d.len % 2) == 0)
 			{
-				key_atob_l(hdr_ptr, d.header, d.len);
-				ecm_hdr_whitelist_add(ecm_hdr_whitelist, &d);
+				if (d.len / 2 > sizeof(d.header))
+					d.len = sizeof(d.header) * 2;
+				memset(d.header, 0, sizeof(d.header));
+				if (key_atob_l(hdr_ptr, d.header, d.len) == 0)
+					ecm_hdr_whitelist_add(ecm_hdr_whitelist, &d);
 			}
 		}
 	}

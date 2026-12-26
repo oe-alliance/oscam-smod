@@ -27,6 +27,9 @@ int8_t cacheex_maxhop_lg(struct s_client *cl);
 
 #ifdef CS_CACHEEX
 extern void cacheex_init(void);
+void cacheex_filter_rdlock(void);
+void cacheex_filter_wrlock(void);
+void cacheex_filter_unlock(void);
 extern void cacheex_clear_account_stats(struct s_auth *account);
 extern void cacheex_clear_client_stats(struct s_client *client);
 extern void cacheex_load_config_file(void);
@@ -47,13 +50,16 @@ void cacheex_update_hash(ECM_REQUEST *er);
 void cacheex_mode1_delay(ECM_REQUEST *er);
 void cacheex_timeout(ECM_REQUEST *er);
 #ifdef CS_CACHEEX_AIO
+void cacheex_reset_hitcache_block(ECM_REQUEST *er);
 char* cxaio_ftab_to_buf(FTAB *lg_only_ftab);
-FTAB caidtab2ftab(CAIDTAB *ctab);
 void caidtab2ftab_add(CAIDTAB *lgonly_ctab, FTAB *lgonly_tab);
 #define CACHEEX_FEATURES 127
 #endif
 #else
 static inline void cacheex_init(void) { }
+static inline void cacheex_filter_rdlock(void) { }
+static inline void cacheex_filter_wrlock(void) { }
+static inline void cacheex_filter_unlock(void) { }
 static inline void cacheex_clear_account_stats(struct s_auth *UNUSED(account)) { }
 static inline void cacheex_clear_client_stats(struct s_client *UNUSED(client)) { }
 static inline void cacheex_load_config_file(void) { }

@@ -41,7 +41,7 @@ void init_stat(void)
 	//checking config
 	if(cfg.lb_nbest_readers < 2)
 		{ cfg.lb_nbest_readers = DEFAULT_NBEST; }
-	if(cfg.lb_nfb_readers < 2)
+	if(cfg.lb_nfb_readers < 0)
 		{ cfg.lb_nfb_readers = DEFAULT_NFB; }
 	if(cfg.lb_min_ecmcount < 2)
 		{ cfg.lb_min_ecmcount = DEFAULT_MIN_ECM_COUNT; }
@@ -125,7 +125,9 @@ void load_stat_from_file(void)
 
 	int32_t i = 1;
 	int32_t valid = 0;
+#ifdef WITH_DEBUG
 	int32_t count = 0;
+#endif
 	int32_t type = 0;
 	char *ptr, *saveptr1 = NULL;
 	char *split[12];
@@ -167,9 +169,9 @@ void load_stat_from_file(void)
 		}
 		else // Old format - keep for compatibility:
 		{
-			i = sscanf(line, "%255s rc %04d caid %04hX prid %06X srvid %04hX time avg %d ms ecms %d last %ld fail %d len %02hX\n",
-					   buf, &s->rc, &s->caid, &s->prid, &s->srvid,
-					   &s->time_avg, &s->ecm_count, &s->last_received.time, &s->fail_factor, &s->ecmlen);
+			i = sscanf(line, "%255s rc %04d caid %04hX prid %06X srvid %04hX time avg %d ms ecms %d last %" SCNd64 " fail %d len %02hX\n",
+						buf, &s->rc, &s->caid, &s->prid, &s->srvid,
+						&s->time_avg, &s->ecm_count, (int64_t *)&s->last_received.millitm, &s->fail_factor, &s->ecmlen);
 			valid = i > 5;
 		}
 
@@ -196,7 +198,9 @@ void load_stat_from_file(void)
 				}
 
 				ll_append(rdr->lb_stat, s);
+#ifdef WITH_DEBUG
 				count++;
+#endif
 			}
 			else
 			{
@@ -361,9 +365,9 @@ static void save_stat_to_file_thread(void)
 				//  s->srvid, s->time_avg, s->ecm_count, s->last_received, s->fail_factor, s->ecmlen);
 
 				//New version:
-				fprintf(file, "%s,%d,%04hX,%06X,%04hX,%04hX,%d,%d,%ld,%d,%02hX\n",
+				fprintf(file, "%s,%d,%04hX,%06X,%04hX,%04hX,%d,%d,%" PRId64 ",%d,%02hX\n",
 						rdr->label, s->rc, s->caid, s->prid,
-						s->srvid, (uint16_t)s->chid, s->time_avg, s->ecm_count, s->last_received.time, s->fail_factor, s->ecmlen);
+						s->srvid, (uint16_t)s->chid, s->time_avg, s->ecm_count, (int64_t)s->last_received.time, s->fail_factor, s->ecmlen);
 
 				count++;
 				//if(count % 500 == 0) { // Saving stats is using too much cpu and causes high file load. so we need a break
@@ -394,6 +398,16 @@ void save_stat_to_file(int32_t thread)
 		{ start_thread("save lb stats", (void *)&save_stat_to_file_thread, NULL, NULL, 1, 1); }
 	else
 		{ save_stat_to_file_thread(); }
+}
+
+/**
+ * Tells if the time t lies before the current connection of a network reader was established.
+ * A timeout from that time says nothing about the reader: its connection was broken then.
+ **/
+static bool before_reader_connect(struct s_reader *rdr, time_t t)
+{
+	struct s_client *cl = rdr->client;
+	return is_network_reader(rdr) && cl && rdr->tcp_connected && t <= cl->login;
 }
 
 /**
@@ -587,6 +601,13 @@ static void add_stat(struct s_reader *rdr, ECM_REQUEST *er, int32_t ecm_time, in
 	if((uint32_t)ecm_time >= cfg.ctimeout)
 		{ rc = E_TIMEOUT;}
 
+	// IGNORE timeouts of requests that were sent before the reader (re)connected: they went into a broken connection
+	if(rc == E_TIMEOUT && before_reader_connect(rdr, er->tps.time))
+	{
+		cs_log_dbg(D_LB, "loadbalancer: NOT adding stat (no block) for reader %s because it reconnected after the request was sent", rdr->label);
+		return;
+	}
+
 	STAT_QUERY q;
 	get_stat_query(er, &q);
 	READER_STAT *s;
@@ -779,7 +800,7 @@ static int32_t get_nfb_readers(ECM_REQUEST *er)
 {
 	int32_t nfb_readers = er->client->account->lb_nfb_readers == -1 ? cfg.lb_nfb_readers : er->client->account->lb_nfb_readers;
 
-	if(nfb_readers <= 0) { nfb_readers = 1; }
+	if(nfb_readers <= 0) { nfb_readers = 0; }
 
 	return nfb_readers;
 }
@@ -939,7 +960,7 @@ static void reset_avgtime_reader(READER_STAT *s, struct s_reader *rdr)
 /* force_reopen=1 -> force opening of block readers
  * force_reopen=0 -> no force opening of block readers, use reopen_seconds
  */
-static void try_open_blocked_readers(ECM_REQUEST *er, STAT_QUERY *q, int32_t *max_reopen, int32_t *force_reopen)
+static void try_open_blocked_readers(ECM_REQUEST *er, STAT_QUERY *q, int32_t *max_reopen, int32_t force_reopen)
 {
 	struct s_ecm_answer *ea;
 	READER_STAT *s;
@@ -958,7 +979,7 @@ static void try_open_blocked_readers(ECM_REQUEST *er, STAT_QUERY *q, int32_t *ma
 		}
 
 		// if force_reopen we must active the "valid" reader
-		if(s->rc != E_FOUND && (*force_reopen) && cfg.lb_force_reopen_always)
+		if(s->rc != E_FOUND && force_reopen && cfg.lb_force_reopen_always)
 		{
 			cs_log_dbg(D_LB, "loadbalancer: force opening reader %s and reset fail_factor! --> ACTIVE", rdr->label);
 			ea->status |= READER_ACTIVE;
@@ -1021,6 +1042,18 @@ void stat_get_best_reader(ECM_REQUEST *er)
 
 	STAT_QUERY q;
 	get_stat_query(er, &q);
+
+	// a timeout from before the current connection of a network reader does not block it any longer
+	for(ea = er->matching_rdr; ea; ea = ea->next)
+	{
+		READER_STAT *st = get_stat(ea->reader, &q);
+		if(st && st->rc == E_TIMEOUT && before_reader_connect(ea->reader, st->last_received.time))
+		{
+			cs_log_dbg(D_LB, "loadbalancer: reader %s has reconnected since its last timeout, not blocked any longer", ea->reader->label);
+			st->rc = E_FOUND;
+			st->fail_factor = 0;
+		}
+	}
 
 	// auto-betatunnel: The trick is: "let the loadbalancer decide"!
 	if(cfg.lb_auto_betatunnel && caid_is_nagra(er->caid) && er->ecmlen) // nagra
@@ -1659,6 +1692,11 @@ void stat_get_best_reader(ECM_REQUEST *er)
 		cs_log_dbg(D_LB, "loadbalancer: NO VALID MATCHING READER FOUND!");
 		force_reopen = 1;
 	}
+	else if(reader_active == 1 && cfg.double_check && is_double_check_caid(er, &cfg.double_check_caid))
+	{
+		cs_log_dbg(D_LB, "loadbalancer: ONLY 1 READER MATCHES AND DOUBLECHECK IS ENABLED!");
+		force_reopen = 1;
+	}
 	else if(retrylimit)
 	{
 		/*
@@ -1703,7 +1741,7 @@ void stat_get_best_reader(ECM_REQUEST *er)
 	}
 
 	//try to reopen max_reopen blocked readers (readers with last ecm not "e_found"); if force_reopen=1, force reopen valid blocked readers!
-	try_open_blocked_readers(er, &q, &max_reopen, &force_reopen);
+	try_open_blocked_readers(er, &q, &max_reopen, force_reopen);
 
 	cs_log_dbg(D_LB, "loadbalancer: --------------------------------------------");
 

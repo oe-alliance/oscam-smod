@@ -13,12 +13,9 @@
 #include "oscam-string.h"
 #include "oscam-time.h"
 
-extern uint16_t len4caid[256];
-
 #define cs_srid      "oscam.srvid"
 #define cs_ratelimit "oscam.ratelimit"
 #define cs_trid      "oscam.tiers"
-#define cs_l4ca      "oscam.guess"
 #define cs_sidt      "oscam.services"
 #define cs_whitelist "oscam.whitelist"
 #define cs_provid    "oscam.provid"
@@ -116,33 +113,8 @@ static void chk_entry4sidtab(char *value, struct s_sidtab *sidtab, int32_t what)
 	char *ptr, *saveptr1 = NULL;
 	uint16_t *slist = (uint16_t *) 0;
 	uint32_t *llist = (uint32_t *) 0;
-#ifdef CS_CACHEEX_AIO
-	uint8_t disablecrccws_only_for_exception = 0;
-	uint8_t no_wait_time = 0;
-	uint8_t lg_only_exception = 0;
-#endif
 	char buf[cs_strlen(value) + 1];
 	cs_strncpy(buf, value, sizeof(buf));
-
-#ifdef CS_CACHEEX_AIO
-	if(what == 5) // lg_only_exception
-	{
-		sidtab->lg_only_exception = a2i(buf, sizeof(lg_only_exception));
-		return;
-	}
-
-	if(what == 4) // no_wait_time
-	{
-		sidtab->no_wait_time = a2i(buf, sizeof(no_wait_time));
-		return;
-	}
-
-	if(what == 3) // disablecrccws_only_for_exception
-	{
-		sidtab->disablecrccws_only_for_exception = a2i(buf, sizeof(disablecrccws_only_for_exception));
-		return;
-	}
-#endif
 
 	b = (what == 1) ? sizeof(uint32_t) : sizeof(uint16_t);
 
@@ -215,17 +187,17 @@ void chk_sidtab(char *token, char *value, struct s_sidtab *sidtab)
 #ifdef CS_CACHEEX_AIO
 	if(!strcmp(token, "disablecrccws_only_for_exception"))
 	{
-		chk_entry4sidtab(value, sidtab, 3);
+		sidtab->disablecrccws_only_for_exception = (strToIntVal(value, 0) > 0) ? 1 : 0;
 		return;
 	}
 	if(!strcmp(token, "no_wait_time"))
 	{
-		chk_entry4sidtab(value, sidtab, 4);
+		sidtab->no_wait_time = (strToIntVal(value, 0) > 0) ? 1 : 0;
 		return;
 	}
 	if(!strcmp(token, "lg_only_exception"))
 	{
-		chk_entry4sidtab(value, sidtab, 5);
+		sidtab->lg_only_exception = (strToIntVal(value, 0) > 0) ? 1 : 0;
 		return;
 	}
 #endif
@@ -308,9 +280,9 @@ int32_t init_sidtab(void)
 		if((token[0] == '[') && (token[l - 1] == ']'))
 		{
 			token[l - 1] = 0;
-			if(nr > MAX_SIDBITS)
+			if(nr >= MAX_SIDBITS)
 			{
-				fprintf(stderr, "Warning: Service No.%d - '%s' ignored. Max allowed Services %d\n", nr, strtolower(token + 1), MAX_SIDBITS);
+				fprintf(stderr, "Warning: Service No.%d - '%s' ignored. Max allowed Services %d\n", nr + 1, strtolower(token + 1), MAX_SIDBITS);
 				nr++;
 				nrr++;
 			}
@@ -338,6 +310,31 @@ int32_t init_sidtab(void)
 	}
 	NULLFREE(token);
 	fclose(fp);
+
+	int32_t sidtab_count = 0;
+	struct s_sidtab *last_allowed = NULL;
+	for(ptr = cfg.sidtab; ptr; ptr = ptr->next)
+	{
+		sidtab_count++;
+		if(sidtab_count == MAX_SIDBITS)
+		{
+			last_allowed = ptr;
+		}
+	}
+
+	if(sidtab_count > MAX_SIDBITS && last_allowed)
+	{
+		struct s_sidtab *next, *overflow = last_allowed->next;
+		last_allowed->next = NULL;
+		while(overflow)
+		{
+			next = overflow->next;
+			free_sidtab(overflow);
+			overflow = next;
+			nrr++;
+		}
+		cs_log("WARNING: services configuration exceeds limit (%d > %d), truncating overflow entries", sidtab_count, MAX_SIDBITS);
+	}
 
 	show_sidtab(cfg.sidtab);
 	++cfg_sidtab_generation;
@@ -770,7 +767,7 @@ int32_t init_srvid(void)
 		if(nr > 2000)
 		{
 			cs_log("WARNING: You risk high CPU load and high ECM times with more than 2000 service-id's!");
-			cs_log("HINT: --> use optimized lists from https://wiki.streamboard.tv/wiki/Srvid");
+			cs_log("HINT: --> use optimized lists from %s/Srvid", WIKI_URL);
 		}
 	}
 
@@ -974,11 +971,9 @@ static struct s_rlimit *ratelimit_read_int(void)
 	char token[1024], str1[1024];
 	int32_t i, ret, count = 0;
 	struct s_rlimit *new_rlimit = NULL, *entry, *last = NULL;
-	uint32_t line = 0;
 
 	while(fgets(token, sizeof(token), fp))
 	{
-		line++;
 		if(cs_strlen(token) <= 1) { continue; }
 		if(token[0] == '#' || token[0] == '/') { continue; }
 		if(cs_strlen(token) > 1024) { continue; }
@@ -1191,9 +1186,9 @@ int32_t chk_global_whitelist(ECM_REQUEST *er, uint32_t *line)
 			{
 				if(match_whitelist(er, entry))
 				{
+					cs_log_dbg(D_TRACE, "whitelist: mapped %04X@%06X to %04X@%06X", er->caid, er->prid, entry->mapcaid, entry->mapprovid);
 					er->caid = entry->mapcaid;
 					er->prid = entry->mapprovid;
-					cs_log_dbg(D_TRACE, "whitelist: mapped %04X@%06X to %04X@%06X", er->caid, er->prid, entry->mapcaid, entry->mapprovid);
 					break;
 				}
 			}
@@ -1402,46 +1397,6 @@ void global_whitelist_read(void)
 	}
 }
 
-void init_len4caid(void)
-{
-	FILE *fp = open_config_file(cs_l4ca);
-	if(!fp)
-		{ return; }
-
-	int32_t nr;
-	char *value, *token;
-
-	if(!cs_malloc(&token, MAXLINESIZE))
-		{ return; }
-
-	memset(len4caid, 0, sizeof(uint16_t) << 8);
-	for(nr = 0; fgets(token, MAXLINESIZE, fp);)
-	{
-		int32_t i, c;
-		char *ptr;
-		if(!(value = strchr(token, ':')))
-			{ continue; }
-		*value++ = '\0';
-		if((ptr = strchr(value, '#')))
-			{ * ptr = '\0'; }
-		if(cs_strlen(trim(token)) != 2)
-			{ continue; }
-		if(cs_strlen(trim(value)) != 4)
-			{ continue; }
-		if((i = byte_atob(token)) < 0)
-			{ continue; }
-		if((c = word_atob(value)) < 0)
-			{ continue; }
-		len4caid[i] = c;
-		nr++;
-	}
-	NULLFREE(token);
-	fclose(fp);
-	if(nr)
-		{ cs_log("%d lengths for caid guessing loaded", nr); }
-	return;
-}
-
 #ifdef MODULE_SERIAL
 static struct s_twin *twin_read_int(void)
 {
@@ -1451,11 +1406,9 @@ static struct s_twin *twin_read_int(void)
 	char token[1024], str1[1024];
 	int32_t i, ret, count = 0;
 	struct s_twin *new_twin = NULL, *entry, *last = NULL;
-	uint32_t line = 0;
 
 	while(fgets(token, sizeof(token), fp))
 	{
-		line++;
 		if(cs_strlen(token) <= 1) { continue; }
 		if(token[0] == '#' || token[0] == '/') { continue; }
 		if(cs_strlen(token) > 1024) { continue; }
@@ -1590,13 +1543,13 @@ int32_t chk_cccam_cfg_F_more(char *line,struct s_auth * account)
 			cno=0;
 			while((p2=strtok_r(sline,",",&optr))){
 				dno=0;
-				uint16_t caid=0,srvid=0;
+				uint16_t fcaid=0,srvid=0;
 				uint32_t provid=0;
 //				cs_debug_mask(D_TRACE,"CHILD:%s",p2);
 				while((p3=strtok_r(p2,":",&iptr))){
 					if(!dno){
-						caid=(uint16_t)a2i(p3,4);
-						account->ftab.filts[dno].caid=caid;
+						fcaid=(uint16_t)a2i(p3,4);
+						account->ftab.filts[dno].caid=fcaid;
 					}
 					if(dno==1){
 						provid=(uint32_t)a2i(p3,6);
@@ -1620,7 +1573,7 @@ int32_t chk_cccam_cfg_F_more(char *line,struct s_auth * account)
 
 								sidtab=sp;
 								for(j=0,found=0;!found && j<sp->num_caid;j++)
-									if(sp->caid[j]==caid)
+									if(sp->caid[j]==fcaid)
 										found=1;
 								if(!found)continue;
 
@@ -1647,9 +1600,9 @@ int32_t chk_cccam_cfg_F_more(char *line,struct s_auth * account)
 								cfg.sidtab=sp;
 							sppos++;
 							memset(sp, 0, sizeof(struct s_sidtab));
-							snprintf(sp->label, sizeof(sp->label),"%04x_%06X_%04X",caid,provid,srvid);
+							snprintf(sp->label, sizeof(sp->label),"%04x_%06X_%04X",fcaid,provid,srvid);
 							char scaid[5],sprovid[7],ssrvid[5];
-							snprintf(scaid,sizeof(scaid),"%04X",caid);
+							snprintf(scaid,sizeof(scaid),"%04X",fcaid);
 							snprintf(sprovid,sizeof(sprovid),"%04X",provid);
 							snprintf(scaid,sizeof(scaid),"%04X",provid);
 
@@ -1672,6 +1625,9 @@ int32_t chk_cccam_cfg_F_more(char *line,struct s_auth * account)
 	return 0;
 }
 
+/* smod: list that CCcam.cfg readers are added to while the readerdb is (re)loaded */
+LLIST *cccamcfg_reader_list = NULL;
+
 void * read_cccamcfg(int32_t mode)
 {
 	struct s_auth *authptr = NULL;
@@ -1682,7 +1638,7 @@ void * read_cccamcfg(int32_t mode)
 	char typ;
 	static int32_t readed_cccamcfg=0;
 	int32_t port,ret;
-	int32_t caid,prid;
+	int32_t rcaid,prid;
 
 	if(!readed_cccamcfg)
 		cs_log("load CCcam config file: %s", cfg.cc_cfgfile);
@@ -1739,14 +1695,14 @@ void * read_cccamcfg(int32_t mode)
 				case 'L':
 #ifdef MODULE_CAMD35
 					proto = "camd35";
-					ret=sscanf(line,"%c:%s%d%s%s%x%x%d",&typ,host,&port,uname,upass,&caid,&prid,&reshare);
+					ret=sscanf(line,"%c:%s%d%s%s%x%x%d",&typ,host,&port,uname,upass,&rcaid,&prid,&reshare);
 					paracount=5;
 #endif
 					break;
 				case 'R':
 #ifdef MODULE_RADEGAST
 					proto = "radegast";
-					ret=sscanf(line,"%c:%s%d%x%x%d",&typ,host,&port,&caid,&prid,&reshare);
+					ret=sscanf(line,"%c:%s%d%x%x%d",&typ,host,&port,&rcaid,&prid,&reshare);
 					paracount=3;
 #endif
 					break;
@@ -1755,7 +1711,8 @@ void * read_cccamcfg(int32_t mode)
 			if(!proto || ret < paracount)continue;
 
 			int32_t found=0;
-			LL_ITER itr = ll_iter_create(configured_readers);
+			LLIST *reader_list = cccamcfg_reader_list ? cccamcfg_reader_list : configured_readers;
+			LL_ITER itr = ll_iter_create(reader_list);
 			struct s_reader *prdr=NULL;
 			while((prdr = ll_iter_next(&itr))){
 				if( strcasecmp(prdr->device,host) == 0 && prdr->r_port == port &&
@@ -1799,7 +1756,7 @@ void * read_cccamcfg(int32_t mode)
 				chk_reader("connectoninit", connectoninit, rdr);
 			}
 
-			ll_append(configured_readers, rdr);
+			ll_append(reader_list, rdr);
 			cs_debug_mask(D_READER,"Add reader device=%s,%d (typ:0x%X, protocol=%s) from CCcam.cfg",rdr->device, rdr->r_port, rdr->typ, proto);
 		}
 		else if (line[0]=='F' && line[1]==':' && mode==CCCAMCFGUSER){

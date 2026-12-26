@@ -1,6 +1,8 @@
 #ifndef OSCAM_CONFIG_H_
 #define OSCAM_CONFIG_H_
 
+#define DEFAULT_NICE 99
+
 char *get_config_filename(char *dest, size_t destlen, const char *filename);
 
 int32_t init_config(void);
@@ -38,7 +40,6 @@ int32_t init_provid(void);
 int32_t init_srvid(void);
 int32_t init_tierid(void);
 int32_t init_fakecws(void);
-void init_len4caid(void);
 
 #ifdef MODULE_SERIAL
 struct ecmtw get_twin(ECM_REQUEST *er); // get twin channel
@@ -50,6 +51,10 @@ void check_caidtab_fn(const char *token, char *value, void *setting, FILE *f);
 void caidvaluetab_fn(const char *token, char *value, void *setting, FILE *f);
 void cacheex_valuetab_fn(const char *token, char *value, void *setting, FILE *f);
 void cacheex_hitvaluetab_fn(const char *token, char *value, void *setting, FILE *f);
+#ifdef CS_CACHEEX_AIO
+void cacheex_ftab_fn(const char *token, char *value, void *setting, FILE *f);
+void cacheex_caidvaluetab_fn(const char *token, char *value, void *setting, FILE *f);
+#endif
 void class_fn(const char *token, char *value, void *setting, FILE *f);
 void group_fn(const char *token, char *value, void *setting, FILE *f);
 void services_fn(const char *token, char *value, void *setting, FILE *f);
@@ -65,11 +70,13 @@ enum ftab_fn
 	FTAB_LOCALCARDS            = 0x20,
 	FTAB_IGNCHKSMCAID          = 0x40,
 	FTAB_IGNCRCCEX4USERONLYFOR = 0x80,
-	FTAB_EMUAU                 = 0x100,
-	FTAB_CCCGBXRESHARE         = 0x200
+	FTAB_DOUBLECHECK           = 0x100,
+	FTAB_CCCGBXRESHARE         = 0x200,
+	FTAB_EMUAU                 = 0x400
 };
 
 void ftab_fn(const char *token, char *value, void *setting, long ftab_type, FILE *f);
+extern LLIST *cccamcfg_reader_list;
 void * read_cccamcfg(int32_t mode);
 
 #endif

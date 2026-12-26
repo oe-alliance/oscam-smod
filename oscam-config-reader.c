@@ -17,9 +17,7 @@
 #ifdef MODULE_GBOX
 #include "module-gbox.h"
 #endif
-#ifdef CS_CACHEEX_AIO
 #include "module-cacheex.h"
-#endif
 
 #define cs_srvr "oscam.server"
 
@@ -218,6 +216,7 @@ static void reader_caid_fn(const char *token, char *value, void *setting, FILE *
 	}
 }
 
+#ifdef WITH_CARDREADER
 static void boxid_fn(const char *token, char *value, void *setting, FILE *f)
 {
 	struct s_reader *rdr = setting;
@@ -231,6 +230,7 @@ static void boxid_fn(const char *token, char *value, void *setting, FILE *f)
 	else if(cfg.http_full_cfg)
 		{ fprintf_conf(f, token, "\n"); }
 }
+#endif
 
 #ifdef READER_JET
 static void jet_authorize_id_fn(const char *token, char *value, void *setting, FILE *f)
@@ -279,8 +279,99 @@ static void tongfang3_calibsn_fn(const char *token, char *value, void *setting, 
 	else if(cfg.http_full_cfg)
 		{ fprintf_conf(f, token, "\n"); }
 }
+
+static void tongfang_boxid_fn(const char *token, char *value, void *setting, FILE *f)
+{
+	struct s_reader *rdr = setting;
+	if(value)
+	{
+		rdr->tongfang_boxid = cs_strlen(value) ? a2i(value, 4) : 0;
+		return;
+	}
+	if(rdr->tongfang_boxid)
+		{ fprintf_conf(f, token, "%08X\n", rdr->tongfang_boxid); }
+	else if(cfg.http_full_cfg)
+		{ fprintf_conf(f, token, "\n"); }
+}
+
+static void stbid_fn(const char *token, char *value, void *setting, FILE *f)
+{
+	struct s_reader *rdr = setting;
+	if(value)
+	{
+		int32_t len = cs_strlen(value);
+		if(len != 16)
+		{
+			rdr->stbid_length = 0;
+			memset(rdr->stbid, 0, 8);
+		}
+		else
+		{
+			if(key_atob_l(value, rdr->stbid, len))
+			{
+				fprintf(stderr, "reader stbid parse error, %s=%s\n", token, value);
+				rdr->stbid_length = 0;
+				memset(rdr->stbid, 0, sizeof(rdr->stbid));
+			}
+			else
+			{
+				rdr->stbid_length = len/2;
+			}
+		}
+		return;
+	}
+	int32_t len = rdr->stbid_length;
+	if(len > 0)
+	{
+		char tmp[len * 2 + 1];
+		fprintf_conf(f, "stbid", "%s\n", cs_hexdump(0, rdr->stbid, len, tmp, sizeof(tmp)));
+	}
+	else if(cfg.http_full_cfg)
+	{
+		fprintf_conf(f, "stbid", "\n");
+	}
+}
+
+static void tongfang3_deskey_fn(const char *token, char *value, void *setting, FILE *f)
+{
+	struct s_reader *rdr = setting;
+	if(value)
+	{
+		int32_t len = cs_strlen(value);
+		if(len != 16)
+		{
+			rdr->tongfang3_deskey_length = 0;
+			memset(rdr->tongfang3_deskey, 0, 8);
+		}
+		else
+		{
+			if(key_atob_l(value, rdr->tongfang3_deskey, len))
+			{
+				fprintf(stderr, "reader tongfang3_deskey parse error, %s=%s\n", token, value);
+				rdr->tongfang3_deskey_length = 0;
+				memset(rdr->tongfang3_deskey, 0, sizeof(rdr->tongfang3_deskey));
+			}
+			else
+			{
+				rdr->tongfang3_deskey_length = len/2;
+			}
+		}
+		return;
+	}
+	int32_t len = rdr->tongfang3_deskey_length;
+	if(len > 0)
+	{
+		char tmp[len * 2 + 1];
+		fprintf_conf(f, "tongfang3_deskey", "%s\n", cs_hexdump(0, rdr->tongfang3_deskey, len, tmp, sizeof(tmp)));
+	}
+	else if(cfg.http_full_cfg)
+	{
+		fprintf_conf(f, "tongfang3_deskey", "\n");
+	}
+}
 #endif
 
+#ifdef WITH_CARDREADER
 static void cwpkkey_fn(const char *token, char *value, void *setting, FILE *f)
 {
 	struct s_reader *rdr = setting;
@@ -425,798 +516,36 @@ static void boxkey_fn(const char *token, char *value, void *setting, FILE *f)
 	else if(cfg.http_full_cfg)
 		{ fprintf_conf(f, "boxkey", "\n"); }
 }
+#endif
 
-#ifdef READER_NAGRA_MERLIN
-static void mod1_fn(const char *token, char *value, void *setting, FILE *f)
+#if defined(READER_NAGRA) || defined(READER_NAGRA_MERLIN)
+static void param_fn(const char *token, char *value, void *setting, long data, FILE *f)
 {
-	struct s_reader *rdr = setting;
+	uint8_t *var = setting, valid_len = data & 0xFF;
+	uint8_t *var_len = (var + (data >> 8));
 	if(value)
 	{
 		int32_t len = cs_strlen(value);
-		if(len != 224)
+		if(len != valid_len * 2 || key_atob_l(value, var, len))
 		{
-			rdr->mod1_length = 0;
-			memset(rdr->mod1, 0, 112);
+			if(len > 0)
+				{ fprintf(stderr, "reader %s parse error, %s=%s\n", token, token, value); }
+			*var_len = 0;
+			memset(var, 0, valid_len);
 		}
 		else
 		{
-			if(key_atob_l(value, rdr->mod1, len))
-			{
-				fprintf(stderr, "reader mod1 parse error, %s=%s\n", token, value);
-				rdr->mod1_length = 0;
-				memset(rdr->mod1, 0, sizeof(rdr->mod1));
-			}
-			else
-			{
-				rdr->mod1_length = len/2;
-			}
+			*var_len = valid_len; // found and correct
 		}
 		return;
 	}
-	int32_t len = rdr->mod1_length;
-	if(len > 0)
+	if(*var_len)
 	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "mod1", "%s\n", cs_hexdump(0, rdr->mod1, len, tmp, sizeof(tmp)));
+		char tmp[*var_len * 2 + 1];
+		fprintf_conf(f, token, "%s\n", cs_hexdump(0, var, *var_len, tmp, sizeof(tmp)));
 	}
 	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "mod1", "\n"); }
-}
-
-static void mod2_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 224)
-		{
-			rdr->mod2_length = 0;
-			memset(rdr->mod2, 0, 112);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->mod2, len))
-			{
-				fprintf(stderr, "reader mod2 parse error, %s=%s\n", token, value);
-				rdr->mod2_length = 0;
-				memset(rdr->mod2, 0, sizeof(rdr->mod2));
-			}
-			else
-			{
-				rdr->mod2_length = len/2;
-			}
-		}
-	return;
-	}
-	int32_t len = rdr->mod2_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "mod2", "%s\n", cs_hexdump(0, rdr->mod2, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "mod2", "\n"); }
-}
-
-static void idird_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 8)
-		{
-			rdr->idird_length = 0;
-			memset(rdr->idird, 0, 4);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->idird, len))
-			{
-				fprintf(stderr, "reader idird parse error, %s=%s\n", token, value);
-				rdr->idird_length = 0;
-				memset(rdr->idird, 0, sizeof(rdr->idird));
-			}
-			else
-			{
-				rdr->idird_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->idird_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "idird", "%s\n", cs_hexdump(0, rdr->idird, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "idird", "\n"); }
-}
-
-static void cmd0eprov_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 4)
-		{
-			rdr->cmd0eprov_length = 0;
-			memset(rdr->cmd0eprov, 0, 2);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cmd0eprov, len))
-			{
-				fprintf(stderr, "reader cmd0eprov parse error, %s=%s\n", token, value);
-				rdr->cmd0eprov_length = 0;
-				memset(rdr->cmd0eprov, 0, sizeof(rdr->cmd0eprov));
-			}
-			else
-			{
-				rdr->cmd0eprov_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cmd0eprov_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cmd0eprov", "%s\n", cs_hexdump(0, rdr->cmd0eprov, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cmd0eprov", "\n"); }
-}
-
-static void key3588_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 272)
-		{
-			rdr->key3588_length = 0;
-			memset(rdr->key3588, 0, 136);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->key3588, len))
-			{
-				fprintf(stderr, "reader key3588 parse error, %s=%s\n", token, value);
-				rdr->key3588_length = 0;
-				memset(rdr->key3588, 0, sizeof(rdr->key3588));
-			}
-			else
-			{
-				rdr->key3588_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->key3588_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "key3588", "%s\n", cs_hexdump(0, rdr->key3588, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "key3588", "\n"); }
-}
-
-static void data50_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = cs_strlen(value);
-		if(len != 160)
-		{
-			rdr->data50_length = 0;
-			memset(rdr->data50, 0, 80);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->data50, len))
-			{
-				fprintf(stderr, "reader data50 parse error, %s=%s\n", token, value);
-				rdr->data50_length = 0;
-				memset(rdr->data50, 0, sizeof(rdr->data50));
-			}
-			else
-			{
-				rdr->data50_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->data50_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "data50", "%s\n", cs_hexdump(0, rdr->data50, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "data50", "\n"); }
-}
-
-static void mod50_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = cs_strlen(value);
-		if(len != 160)
-		{
-			rdr->mod50_length = 0;
-			memset(rdr->mod50, 0, 80);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->mod50, len))
-			{
-				fprintf(stderr, "reader mod50 parse error, %s=%s\n", token, value);
-				rdr->mod50_length = 0;
-				memset(rdr->mod50, 0, sizeof(rdr->mod50));
-			}
-			else
-			{
-				rdr->mod50_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->mod50_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "mod50", "%s\n", cs_hexdump(0, rdr->mod50, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "mod50", "\n"); }
-}
-
-static void key3460_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = cs_strlen(value);
-		if(len != 192)
-		{
-			rdr->key3460_length = 0;
-			memset(rdr->key3460, 0, 96);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->key3460, len))
-			{
-				fprintf(stderr, "reader key3460 parse error, %s=%s\n", token, value);
-				rdr->key3460_length = 0;
-				memset(rdr->key3460, 0, sizeof(rdr->key3460));
-			}
-			else
-			{
-				rdr->key3460_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->key3460_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "key3460", "%s\n", cs_hexdump(0, rdr->key3460, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "key3460", "\n"); }
-}
-
-static void key3310_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = cs_strlen(value);
-		if(len != 32)
-		{
-			rdr->key3310_length = 0;
-			memset(rdr->key3310, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->key3310, len))
-			{
-				fprintf(stderr, "reader key3310 parse error, %s=%s\n", token, value);
-				rdr->key3310_length = 0;
-				memset(rdr->key3310, 0, sizeof(rdr->key3310));
-			}
-			else
-			{
-				rdr->key3310_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->key3310_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "key3310", "%s\n", cs_hexdump(0, rdr->key3310, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "key3310", "\n"); }
-}
-
-static void nuid_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = cs_strlen(value);
-		if(len != 8)
-		{
-			rdr->nuid_length = 0;
-			memset(rdr->nuid, 0, 4);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->nuid, len))
-			{
-				fprintf(stderr, "reader nuid parse error, %s=%s\n", token, value);
-				rdr->nuid_length = 0;
-				memset(rdr->nuid, 0, sizeof(rdr->nuid));
-			}
-			else
-			{
-				rdr->nuid_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->nuid_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "nuid", "%s\n", cs_hexdump(0, rdr->nuid, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "nuid", "\n"); }
-}
-
-static void forcepair_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 2)
-		{
-			rdr->forcepair_length = 0;
-			memset(rdr->forcepair, 0, 1);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->forcepair, len))
-			{
-				fprintf(stderr, "reader forcepair parse error, %s=%s\n", token, value);
-				rdr->forcepair_length = 0;
-				memset(rdr->forcepair, 0, sizeof(rdr->forcepair));
-			}
-			else
-			{
-				rdr->forcepair_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->forcepair_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "forcepair", "%s\n", cs_hexdump(0, rdr->forcepair, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "forcepair", "\n"); }
-}
-
-static void otpcsc_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 4)
-		{
-			rdr->otpcsc_length = 0;
-			memset(rdr->otpcsc, 0, 2);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->otpcsc, len))
-			{
-				fprintf(stderr, "reader otpcsc parse error, %s=%s\n", token, value);
-				rdr->otpcsc_length = 0;
-				memset(rdr->otpcsc, 0, sizeof(rdr->otpcsc));
-			}
-			else
-			{
-				rdr->otpcsc_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->otpcsc_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "otpcsc", "%s\n", cs_hexdump(0, rdr->otpcsc, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "otpcsc", "\n"); }
-}
-
-static void otacsc_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 4)
-		{
-			rdr->otacsc_length = 0;
-			memset(rdr->otacsc, 0, 2);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->otacsc, len))
-			{
-				fprintf(stderr, "reader otacsc parse error, %s=%s\n", token, value);
-				rdr->otacsc_length = 0;
-				memset(rdr->otacsc, 0, sizeof(rdr->otacsc));
-			}
-			else
-			{
-				rdr->otacsc_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->otacsc_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "otacsc", "%s\n", cs_hexdump(0, rdr->otacsc, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "otacsc", "\n"); }
-}
-
-static void cwpkcaid_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 4)
-		{
-			rdr->cwpkcaid_length = 0;
-			memset(rdr->cwpkcaid, 0, 2);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwpkcaid, len))
-			{
-				fprintf(stderr, "reader cwpkcaid parse error, %s=%s\n", token, value);
-				rdr->cwpkcaid_length = 0;
-				memset(rdr->cwpkcaid, 0, sizeof(rdr->cwpkcaid));
-			}
-			else
-			{
-				rdr->cwpkcaid_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwpkcaid_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwpkcaid", "%s\n", cs_hexdump(0, rdr->cwpkcaid, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cwpkcaid", "\n"); }
-}
-
-static void cwekey0_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = cs_strlen(value);
-		if(len != 32)
-		{
-			rdr->cwekey0_length = 0;
-			memset(rdr->cwekey0, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwekey0, len))
-			{
-				fprintf(stderr, "reader cwekey0 parse error, %s=%s\n", token, value);
-				rdr->cwekey0_length = 0;
-				memset(rdr->cwekey0, 0, sizeof(rdr->cwekey0));
-			}
-			else
-			{
-				rdr->cwekey0_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwekey0_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwekey0", "%s\n", cs_hexdump(0, rdr->cwekey0, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cwekey0", "\n"); }
-}
-
-static void cwekey1_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 32)
-		{
-			rdr->cwekey1_length = 0;
-			memset(rdr->cwekey1, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwekey1, len))
-			{
-				fprintf(stderr, "reader cwekey1 parse error, %s=%s\n", token, value);
-				rdr->cwekey1_length = 0;
-				memset(rdr->cwekey1, 0, sizeof(rdr->cwekey1));
-			}
-			else
-			{
-				rdr->cwekey1_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwekey1_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwekey1", "%s\n", cs_hexdump(0, rdr->cwekey1, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cwekey1", "\n"); }
-}
-
-static void cwekey2_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 32)
-		{
-			rdr->cwekey2_length = 0;
-			memset(rdr->cwekey2, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwekey2, len))
-			{
-				fprintf(stderr, "reader cwekey2 parse error, %s=%s\n", token, value);
-				rdr->cwekey2_length = 0;
-				memset(rdr->cwekey2, 0, sizeof(rdr->cwekey2));
-			}
-			else
-			{
-				rdr->cwekey2_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwekey2_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwekey2", "%s\n", cs_hexdump(0, rdr->cwekey2, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cwekey2", "\n"); }
-}
-
-static void cwekey3_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 32)
-		{
-			rdr->cwekey3_length = 0;
-			memset(rdr->cwekey3, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwekey3, len))
-			{
-				fprintf(stderr, "reader cwekey3 parse error, %s=%s\n", token, value);
-				rdr->cwekey3_length = 0;
-				memset(rdr->cwekey3, 0, sizeof(rdr->cwekey3));
-			}
-			else
-			{
-				rdr->cwekey3_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwekey3_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwekey3", "%s\n", cs_hexdump(0, rdr->cwekey3, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cwekey3", "\n"); }
-}
-
-static void cwekey4_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 32)
-		{
-			rdr->cwekey4_length = 0;
-			memset(rdr->cwekey4, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwekey4, len))
-			{
-				fprintf(stderr, "reader cwekey4 parse error, %s=%s\n", token, value);
-				rdr->cwekey4_length = 0;
-				memset(rdr->cwekey4, 0, sizeof(rdr->cwekey4));
-			}
-			else
-			{
-				rdr->cwekey4_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwekey4_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwekey4", "%s\n", cs_hexdump(0, rdr->cwekey4, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-	{ fprintf_conf(f, "cwekey4", "\n"); }
-}
-
-static void cwekey5_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 32)
-		{
-			rdr->cwekey5_length = 0;
-			memset(rdr->cwekey5, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwekey5, len))
-			{
-				fprintf(stderr, "reader cwekey5 parse error, %s=%s\n", token, value);
-				rdr->cwekey5_length = 0;
-				memset(rdr->cwekey5, 0, sizeof(rdr->cwekey5));
-			}
-			else
-			{
-				rdr->cwekey5_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwekey5_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwekey5", "%s\n", cs_hexdump(0, rdr->cwekey5, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cwekey5", "\n"); }
-}
-
-static void cwekey6_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 32)
-		{
-			rdr->cwekey6_length = 0;
-			memset(rdr->cwekey6, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwekey6, len))
-			{
-				fprintf(stderr, "reader cwekey6 parse error, %s=%s\n", token, value);
-				rdr->cwekey6_length = 0;
-				memset(rdr->cwekey6, 0, sizeof(rdr->cwekey6));
-			}
-			else
-			{
-				rdr->cwekey6_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwekey6_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwekey6", "%s\n", cs_hexdump(0, rdr->cwekey6, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cwekey6", "\n"); }
-}
-
-static void cwekey7_fn(const char *token, char *value, void *setting, FILE *f)
-{
-	struct s_reader *rdr = setting;
-	if(value)
-	{
-		int32_t len = strlen(value);
-		if(len != 32)
-		{
-			rdr->cwekey7_length = 0;
-			memset(rdr->cwekey7, 0, 16);
-		}
-		else
-		{
-			if(key_atob_l(value, rdr->cwekey7, len))
-			{
-				fprintf(stderr, "reader cwekey7 parse error, %s=%s\n", token, value);
-				rdr->cwekey7_length = 0;
-				memset(rdr->cwekey7, 0, sizeof(rdr->cwekey7));
-			}
-			else
-			{
-				rdr->cwekey7_length = len/2;
-			}
-		}
-		return;
-	}
-	int32_t len = rdr->cwekey7_length;
-	if(len > 0)
-	{
-		char tmp[len * 2 + 1];
-		fprintf_conf(f, "cwekey7", "%s\n", cs_hexdump(0, rdr->cwekey7, len, tmp, sizeof(tmp)));
-	}
-	else if(cfg.http_full_cfg)
-		{ fprintf_conf(f, "cwekey7", "\n"); }
+		{ fprintf_conf(f, token, "\n"); }
 }
 #endif
 
@@ -1236,7 +565,36 @@ static void flags_fn(const char *token, char *value, void *setting, long flag, F
 		{ fprintf_conf(f, token, "%d\n", (*var & flag) ? 1 : 0); }
 }
 
+#ifdef READER_VIDEOGUARD
 static void ins7E_fn(const char *token, char *value, void *setting, long var_size, FILE *f)
+{
+	uint8_t *var = setting;
+	var_size -= 1; // var_size contains sizeof(var) which is [X + 1]
+	if(value)
+	{
+		int32_t len = cs_strlen(value);
+		if(len != var_size * 2 || key_atob_l(value, var, len))
+		{
+			if(len > 0)
+				{ fprintf(stderr, "reader %s parse error, %s=%s\n", token, token, value); }
+			memset(var, 0, var_size + 1);
+		}
+		else
+		{
+			var[var_size] = 1; // found and correct
+		}
+		return;
+	}
+	if(var[var_size])
+	{
+		char tmp[var_size * 2 + 1];
+		fprintf_conf(f, token, "%s\n", cs_hexdump(0, var, var_size, tmp, sizeof(tmp)));
+	}
+	else if(cfg.http_full_cfg)
+		{ fprintf_conf(f, token, "\n"); }
+}
+
+static void ins42_fn(const char *token, char *value, void *setting, long var_size, FILE *f)
 {
 	uint8_t *var = setting;
 	var_size -= 1; // var_size contains sizeof(var) which is [X + 1]
@@ -1290,7 +648,9 @@ static void des_and_3des_key_fn(const char *token, char *value, void *setting, F
 	else if(cfg.http_full_cfg)
 		{ fprintf_conf(f, token, "\n"); }
 }
+#endif
 
+#ifdef WITH_CARDREADER
 static void atr_fn(const char *token, char *value, void *setting, FILE *f)
 {
 	struct s_reader *rdr = setting;
@@ -1343,6 +703,7 @@ static void detect_fn(const char *token, char *value, void *setting, FILE *f)
 	}
 	fprintf_conf(f, token, "%s%s\n", rdr->detect & 0x80 ? "!" : "", RDR_CD_TXT[rdr->detect & 0x7f]);
 }
+#endif
 
 void ftab_fn(const char *token, char *value, void *setting, long ftab_type, FILE *f)
 {
@@ -1350,9 +711,16 @@ void ftab_fn(const char *token, char *value, void *setting, long ftab_type, FILE
 	if(value)
 	{
 		if(cs_strlen(value))
-			chk_ftab(value, ftab);
+		{
+			if(ftab_type & FTAB_FBPCAID)
+				{ chk_ftab_ex(value, ftab, CHK_FTAB_ALLOW_CAID); }
+			else if(ftab_type & FTAB_DOUBLECHECK)
+				{ chk_ftab_ex(value, ftab, CHK_FTAB_ALLOW_CAID | CHK_FTAB_COMMA_CAIDS); }
+			else
+				{ chk_ftab(value, ftab); }
+		}
 		else
-			ftab_clear(ftab);
+			{ ftab_clear(ftab); }
 		return;
 	}
 	if(ftab_type & FTAB_READER)
@@ -1378,6 +746,7 @@ void ftab_fn(const char *token, char *value, void *setting, long ftab_type, FILE
 	free_mk_t(value);
 }
 
+#ifdef READER_VIACCESS
 static void aeskeys_fn(const char *token, char *value, void *setting, FILE *f)
 {
 	struct s_reader *rdr = setting;
@@ -1391,6 +760,7 @@ static void aeskeys_fn(const char *token, char *value, void *setting, FILE *f)
 		{ fprintf_conf(f, token, "%s\n", value); }
 	free_mk_t(value);
 }
+#endif
 
 static void emmcache_fn(const char *token, char *value, void *setting, FILE *f)
 {
@@ -1668,6 +1038,60 @@ static void cooldown_fn(const char *token, char *value, void *setting, FILE *f)
 	}
 }
 
+static void parallelfactor_fn(const char *token, char *value, void *setting, FILE *f)
+{
+	struct s_reader *rdr = setting;
+	if(value)
+	{
+		if(cs_strlen(value) == 0)
+		{
+			rdr->parallelfactor = 1.5;  // default
+		}
+		else
+		{
+			// Parse float manually to avoid locale issues (strtof uses locale decimal separator)
+			// Accept both '.' and ',' as decimal separator
+			char tmp[32];
+			cs_strncpy(tmp, value, sizeof(tmp));
+
+			// Find decimal separator (either . or ,)
+			char *sep = strchr(tmp, '.');
+			if(!sep) sep = strchr(tmp, ',');
+
+			if(sep)
+			{
+				*sep = '\0';  // Split at separator
+				int32_t integer_part = atoi(tmp);
+				float frac = 0.0f, divisor = 10.0f;
+				char *p;
+				for(p = sep + 1; *p >= '0' && *p <= '9'; p++)
+				{
+					frac += (float)(*p - '0') / divisor;
+					divisor *= 10.0f;
+				}
+				rdr->parallelfactor = (integer_part < 0 || tmp[0] == '-') ? -1.0f : (float)integer_part + frac;
+			}
+			else
+			{
+				rdr->parallelfactor = (float)atoi(tmp);
+			}
+
+			if(rdr->parallelfactor < 0)
+				rdr->parallelfactor = 1.5;  // default on negative
+		}
+		return;
+	}
+	// Write config: use comma as decimal separator
+	if(rdr->parallelfactor != 1.5 || cfg.http_full_cfg)
+	{
+		char buf[16];
+		snprintf(buf, sizeof(buf), "%.1f", rdr->parallelfactor);
+		char *dot = strchr(buf, '.');
+		if(dot) *dot = ',';
+		fprintf_conf(f, token, "%s\n", buf);
+	}
+}
+
 static void cooldowndelay_fn(const char *UNUSED(token), char *value, void *setting, FILE *UNUSED(f))
 {
 	struct s_reader *rdr = setting;
@@ -1710,10 +1134,12 @@ void reader_fixups_fn(void *var)
 #endif
 
 #ifdef CS_CACHEEX_AIO
+	cacheex_filter_wrlock();
 	caidtab2ftab_add(&rdr->cacheex.localgenerated_only_in_caidtab, &rdr->cacheex.lg_only_in_tab);
 	caidtab_clear(&rdr->cacheex.localgenerated_only_in_caidtab);
 	caidtab2ftab_add(&rdr->cacheex.localgenerated_only_caidtab, &rdr->cacheex.lg_only_tab);
 	caidtab_clear(&rdr->cacheex.localgenerated_only_caidtab);
+	cacheex_filter_unlock();
 #endif
 
 	if(is_cascading_reader(rdr) && (rdr->typ == R_CAMD35 || rdr->typ == R_CS378X))
@@ -1726,6 +1152,78 @@ void reader_fixups_fn(void *var)
 		if(rdr->typ == R_CAMD35)
 			{ rdr->keepalive = 0; } // with NO-cacheex, and UDP, keepalive is not required!
 	}
+
+	// Allocate parallel_slots on first setup; size changes require OSCam restart
+	// Two separate arrays: active slots (maxparallel) and pending slots (round(maxparallel * parallelfactor))
+	if(rdr->maxparallel > 0)
+	{
+		// Set default parallelfactor if negative (not configured)
+		// parallelfactor = 0 is valid (disables pending slots)
+		if(rdr->parallelfactor < 0)
+			{ rdr->parallelfactor = 1.5f; }
+
+		if(!rdr->parallel_slots)
+		{
+			int32_t active_size = rdr->maxparallel;
+			int32_t pending_size = 0;
+
+			if(rdr->parallelfactor > 0.0f)
+			{
+				double p = (double)active_size * rdr->parallelfactor + 0.5;
+				if(p > (double)INT32_MAX || (size_t)p > SIZE_MAX / sizeof(struct s_parallel_slot))
+					{ active_size = 0; }
+				else
+					{ pending_size = (p < 1.0) ? 1 : (int32_t)p; }
+			}
+
+			if(active_size <= 0 || (size_t)active_size > SIZE_MAX / sizeof(struct s_parallel_slot))
+			{
+				rdr->maxparallel = 0;
+			}
+			else
+			{
+				struct s_parallel_slot *slots = NULL;
+				struct s_parallel_slot *prov = NULL;
+				if(!cs_malloc(&slots, (size_t)active_size * sizeof(struct s_parallel_slot)))
+				{
+					rdr->maxparallel = 0; // disable on allocation failure
+				}
+				else if(pending_size > 0 && !cs_malloc(&prov, (size_t)pending_size * sizeof(struct s_parallel_slot)))
+				{
+					NULLFREE(slots); // free first array on second failure
+					rdr->maxparallel = 0;
+				}
+				else
+				{
+					if(!rdr->parallel_lock.name)
+						{ cs_lock_create(__func__, &rdr->parallel_lock, "parallel_lock", 5000); }
+					cs_writelock(__func__, &rdr->parallel_lock);
+					if(!rdr->blocked_services)
+						{ rdr->blocked_services = ll_create("blocked_services"); }
+					rdr->parallel_slots = slots;
+					rdr->parallel_slots_prov = prov;
+					rdr->parallel_slots_size = active_size;
+					rdr->parallel_slots_prov_size = prov ? pending_size : 0;
+					rdr->parallel_full = 0;
+					cs_writeunlock(__func__, &rdr->parallel_lock);
+				}
+			}
+		}
+	}
+	else if(rdr->parallel_slots || rdr->parallel_slots_prov || rdr->blocked_services)
+	{
+		// maxparallel was disabled, free the slots safely under lock
+		if(rdr->parallel_lock.name)
+			{ cs_writelock(__func__, &rdr->parallel_lock); }
+		rdr->parallel_slots_size = 0;
+		rdr->parallel_slots_prov_size = 0;
+		NULLFREE(rdr->parallel_slots);
+		NULLFREE(rdr->parallel_slots_prov);
+		ll_destroy_data(&rdr->blocked_services);
+		rdr->parallel_full = 0;
+		if(rdr->parallel_lock.name)
+			{ cs_writeunlock(__func__, &rdr->parallel_lock); }
+	}
 }
 
 #define OFS(X) offsetof(struct s_reader, X)
@@ -1735,12 +1233,13 @@ static const struct config_list reader_opts[] =
 {
 	DEF_OPT_FIXUP_FUNC(reader_fixups_fn),
 	DEF_OPT_FUNC("label"                          , 0,                                    reader_label_fn),
-#ifdef WEBIF
+#if defined(WEBIF) || defined(MODULE_GBOX)
 	DEF_OPT_STR("description"                     , OFS(description),                     NULL),
 #endif
 	DEF_OPT_INT8("enable"                         , OFS(enable),                          1),
 	DEF_OPT_FUNC("protocol"                       , 0,                                    protocol_fn),
 	DEF_OPT_FUNC("device"                         , 0,                                    device_fn),
+	DEF_OPT_UINT8("ipv4force"                     , OFS(ipv4force),                       0),
 	DEF_OPT_HEX("key"                             , OFS(ncd_key),                         SIZEOF(ncd_key)),
 	DEF_OPT_SSTR("user"                           , OFS(r_usr),                           "", SIZEOF(r_usr)),
 	DEF_OPT_SSTR("password"                       , OFS(r_pwd),                           "", SIZEOF(r_pwd)),
@@ -1764,9 +1263,11 @@ static const struct config_list reader_opts[] =
 	DEF_OPT_INT8("disableserverfilter"            , OFS(ncd_disable_server_filt),         0),
 	DEF_OPT_INT8("connectoninit"                  , OFS(ncd_connect_on_init),             0),
 	DEF_OPT_UINT8("keepalive"                     , OFS(keepalive),                       0),
+#ifdef WITH_CARDREADER
 	DEF_OPT_INT8("smargopatch"                    , OFS(smargopatch),                     0),
 	DEF_OPT_INT8("autospeed"                      , OFS(autospeed),                       1),
 	DEF_OPT_UINT8("sc8in1_dtrrts_patch"           , OFS(sc8in1_dtrrts_patch),             0),
+#endif
 	DEF_OPT_INT8("fallback"                       , OFS(fallback),                        0),
 	DEF_OPT_FUNC_X("fallback_percaid"             , OFS(fallback_percaid),                ftab_fn, FTAB_READER | FTAB_FBPCAID),
 	DEF_OPT_FUNC_X("localcards"                   , OFS(localcards),                      ftab_fn, FTAB_READER | FTAB_LOCALCARDS),
@@ -1790,60 +1291,87 @@ static const struct config_list reader_opts[] =
 	DEF_OPT_UINT8("cacheex_lg_only_remote_settings", OFS(cacheex.lg_only_remote_settings), 1),
 	DEF_OPT_UINT8("cacheex_localgenerated_only"   , OFS(cacheex.localgenerated_only),     0),
 	DEF_OPT_FUNC("cacheex_localgenerated_only_caid", OFS(cacheex.localgenerated_only_caidtab), check_caidtab_fn),
-	DEF_OPT_FUNC_X("cacheex_lg_only_tab"          , OFS(cacheex.lg_only_tab),             ftab_fn, FTAB_ACCOUNT),
+	DEF_OPT_FUNC("cacheex_lg_only_tab"            , OFS(cacheex.lg_only_tab),             cacheex_ftab_fn),
 	DEF_OPT_UINT8("cacheex_lg_only_in_aio_only"	  , OFS(cacheex.lg_only_in_aio_only),     0),
 	DEF_OPT_UINT8("cacheex_localgenerated_only_in", OFS(cacheex.localgenerated_only_in),  0),
 	DEF_OPT_FUNC("cacheex_localgenerated_only_in_caid", OFS(cacheex.localgenerated_only_in_caidtab), check_caidtab_fn),
-	DEF_OPT_FUNC_X("cacheex_lg_only_in_tab"       , OFS(cacheex.lg_only_in_tab),          ftab_fn, FTAB_ACCOUNT),
-	DEF_OPT_FUNC("cacheex_nopushafter"            , OFS(cacheex.cacheex_nopushafter_tab), caidvaluetab_fn),
+	DEF_OPT_FUNC("cacheex_lg_only_in_tab"         , OFS(cacheex.lg_only_in_tab),          cacheex_ftab_fn),
+	DEF_OPT_FUNC("cacheex_nopushafter"            , OFS(cacheex.cacheex_nopushafter_tab), cacheex_caidvaluetab_fn),
 #endif
 #endif
 	DEF_OPT_FUNC("caid"                           , OFS(ctab),                            reader_caid_fn),
+#ifdef WITH_CARDREADER
 	DEF_OPT_FUNC("atr"                            , 0,                                    atr_fn),
 	DEF_OPT_FUNC("boxid"                          , 0,                                    boxid_fn),
-#ifdef READER_TONGFANG
-	DEF_OPT_FUNC("tongfang3_calibsn"    , 0,                            tongfang3_calibsn_fn),
+#endif
+#ifdef  READER_TONGFANG
+	DEF_OPT_FUNC("tongfang3_calibsn"              , 0,                                    tongfang3_calibsn_fn),
+	DEF_OPT_FUNC("tongfang_boxid"                 , 0,                                    tongfang_boxid_fn),
+	DEF_OPT_FUNC("stbid"                          , 0,                                    stbid_fn),
+	DEF_OPT_FUNC("tongfang3_deskey"               , 0,                                    tongfang3_deskey_fn),
 #endif
 #ifdef READER_JET
 	DEF_OPT_FUNC("jet_authorize_id"     , 0,                            jet_authorize_id_fn),
 	DEF_OPT_INT8("jet_fix_ecm"          , OFS(jet_fix_ecm),             0),
 	DEF_OPT_INT8("jet_resync_vendorkey" , OFS(jet_resync_vendorkey),    0),
 #endif
+#ifdef WITH_CARDREADER
 	DEF_OPT_FUNC("boxkey"                         , 0,                                    boxkey_fn),
 	DEF_OPT_FUNC("rsakey"                         , 0,                                    rsakey_fn),
 	DEF_OPT_FUNC("cwpkkey"                        , 0,                                    cwpkkey_fn),
 	DEF_OPT_FUNC("deskey"                         , 0,                                    deskey_fn),
+#endif
 #ifdef READER_NAGRA_MERLIN
-	DEF_OPT_FUNC("mod1"                           , 0,                                    mod1_fn),
-	DEF_OPT_FUNC("idird"                          , 0,                                    idird_fn),
-	DEF_OPT_FUNC("cmd0eprov"                      , 0,                                    cmd0eprov_fn),
-	DEF_OPT_FUNC("mod2"                           , 0,                                    mod2_fn),
-	DEF_OPT_FUNC("key3588"                        , 0,                                    key3588_fn),
-	DEF_OPT_FUNC("key3460"                        , 0,                                    key3460_fn),
-	DEF_OPT_FUNC("key3310"                        , 0,                                    key3310_fn),
-	DEF_OPT_FUNC("data50"                         , 0,                                    data50_fn),
-	DEF_OPT_FUNC("mod50"                          , 0,                                    mod50_fn),
-	DEF_OPT_FUNC("nuid"                           , 0,                                    nuid_fn),
-	DEF_OPT_FUNC("forcepair"                      , 0,                                    forcepair_fn),
-	DEF_OPT_FUNC("otpcsc"                         , 0,                                    otpcsc_fn),
-	DEF_OPT_FUNC("otacsc"                         , 0,                                    otacsc_fn),
-	DEF_OPT_FUNC("cwpkcaid"                       , 0,                                    cwpkcaid_fn),
-	DEF_OPT_FUNC("cwekey0"                        , 0,                                    cwekey0_fn),
-	DEF_OPT_FUNC("cwekey1"                        , 0,                                    cwekey1_fn),
-	DEF_OPT_FUNC("cwekey2"                        , 0,                                    cwekey2_fn),
-	DEF_OPT_FUNC("cwekey3"                        , 0,                                    cwekey3_fn),
-	DEF_OPT_FUNC("cwekey4"                        , 0,                                    cwekey4_fn),
-	DEF_OPT_FUNC("cwekey5"                        , 0,                                    cwekey5_fn),
-	DEF_OPT_FUNC("cwekey6"                        , 0,                                    cwekey6_fn),
-	DEF_OPT_FUNC("cwekey7"                        , 0,                                    cwekey7_fn),
+	DEF_OPT_FUNC_X("mod1"                         , OFS(mod1),                            param_fn, SIZEOF(mod1) ^ (OFS(mod1_length) - OFS(mod1)) << 8),
+	DEF_OPT_FUNC_X("idird"                        , OFS(idird),                           param_fn, SIZEOF(idird) ^ (OFS(idird_length) - OFS(idird)) << 8),
+	DEF_OPT_FUNC_X("cmd0eprov"                    , OFS(cmd0eprov),                       param_fn, SIZEOF(cmd0eprov) ^ (OFS(cmd0eprov_length) - OFS(cmd0eprov)) << 8),
+	DEF_OPT_FUNC_X("mod2"                         , OFS(mod2),                            param_fn, SIZEOF(mod2) ^ (OFS(mod2_length) - OFS(mod2)) << 8),
+	DEF_OPT_FUNC_X("key3588"                      , OFS(key3588),                         param_fn, SIZEOF(key3588) ^ (OFS(key3588_length) - OFS(key3588)) << 8),
+	DEF_OPT_FUNC_X("key3460"                      , OFS(key3460),                         param_fn, SIZEOF(key3460) ^ (OFS(key3460_length) - OFS(key3460)) << 8),
+	DEF_OPT_FUNC_X("key3310"                      , OFS(key3310),                         param_fn, SIZEOF(key3310) ^ (OFS(key3310_length) - OFS(key3310)) << 8),
+	DEF_OPT_FUNC_X("data50"                       , OFS(data50),                          param_fn, SIZEOF(data50) ^ (OFS(data50_length) - OFS(data50)) << 8),
+	DEF_OPT_FUNC_X("mod50"                        , OFS(mod50),                           param_fn, SIZEOF(mod50) ^ (OFS(mod50_length) - OFS(mod50)) << 8),
+	DEF_OPT_FUNC_X("nuid"                         , OFS(nuid),                            param_fn, SIZEOF(nuid) ^ (OFS(nuid_length) - OFS(nuid)) << 8),
+	DEF_OPT_FUNC_X("forcepair"                    , OFS(forcepair),                       param_fn, SIZEOF(forcepair) ^ (OFS(forcepair_length) - OFS(forcepair)) << 8),
+	DEF_OPT_FUNC_X("otpcsc"                       , OFS(otpcsc),                          param_fn, SIZEOF(otpcsc) ^ (OFS(otpcsc_length) - OFS(otpcsc)) << 8),
+	DEF_OPT_FUNC_X("otacsc"                       , OFS(otacsc),                          param_fn, SIZEOF(otacsc) ^ (OFS(otacsc_length) - OFS(otacsc)) << 8),
+	DEF_OPT_FUNC_X("cwpkcaid"                     , OFS(cwpkcaid),                        param_fn, SIZEOF(cwpkcaid) ^ (OFS(cwpkcaid_length) - OFS(cwpkcaid)) << 8),
+	DEF_OPT_FUNC_X("cwekey0"                      , OFS(cwekey[0]),                       param_fn, SIZEOF(cwekey[0]) ^ (OFS(cwekey_length[0]) - OFS(cwekey[0])) << 8),
+	DEF_OPT_FUNC_X("cwekey1"                      , OFS(cwekey[1]),                       param_fn, SIZEOF(cwekey[1]) ^ (OFS(cwekey_length[1]) - OFS(cwekey[1])) << 8),
+	DEF_OPT_FUNC_X("cwekey2"                      , OFS(cwekey[2]),                       param_fn, SIZEOF(cwekey[2]) ^ (OFS(cwekey_length[2]) - OFS(cwekey[2])) << 8),
+	DEF_OPT_FUNC_X("cwekey3"                      , OFS(cwekey[3]),                       param_fn, SIZEOF(cwekey[3]) ^ (OFS(cwekey_length[3]) - OFS(cwekey[3])) << 8),
+	DEF_OPT_FUNC_X("cwekey4"                      , OFS(cwekey[4]),                       param_fn, SIZEOF(cwekey[4]) ^ (OFS(cwekey_length[4]) - OFS(cwekey[4])) << 8),
+	DEF_OPT_FUNC_X("cwekey5"                      , OFS(cwekey[5]),                       param_fn, SIZEOF(cwekey[5]) ^ (OFS(cwekey_length[5]) - OFS(cwekey[5])) << 8),
+	DEF_OPT_FUNC_X("cwekey6"                      , OFS(cwekey[6]),                       param_fn, SIZEOF(cwekey[6]) ^ (OFS(cwekey_length[6]) - OFS(cwekey[6])) << 8),
+	DEF_OPT_FUNC_X("cwekey7"                      , OFS(cwekey[7]),                       param_fn, SIZEOF(cwekey[7]) ^ (OFS(cwekey_length[7]) - OFS(cwekey[7])) << 8),
+	DEF_OPT_FUNC_X("cwekey8"                      , OFS(cwekey[8]),                       param_fn, SIZEOF(cwekey[8]) ^ (OFS(cwekey_length[8]) - OFS(cwekey[8])) << 8),
+	DEF_OPT_FUNC_X("cwekey9"                      , OFS(cwekey[9]),                       param_fn, SIZEOF(cwekey[9]) ^ (OFS(cwekey_length[9]) - OFS(cwekey[9])) << 8),
+	DEF_OPT_FUNC_X("cwekey10"                     , OFS(cwekey[10]),                      param_fn, SIZEOF(cwekey[10]) ^ (OFS(cwekey_length[10]) - OFS(cwekey[10])) << 8),
+	DEF_OPT_FUNC_X("cwekey11"                     , OFS(cwekey[11]),                      param_fn, SIZEOF(cwekey[11]) ^ (OFS(cwekey_length[11]) - OFS(cwekey[11])) << 8),
+	DEF_OPT_FUNC_X("cwekey12"                     , OFS(cwekey[12]),                      param_fn, SIZEOF(cwekey[12]) ^ (OFS(cwekey_length[12]) - OFS(cwekey[12])) << 8),
+	DEF_OPT_FUNC_X("cwekey13"                     , OFS(cwekey[13]),                      param_fn, SIZEOF(cwekey[13]) ^ (OFS(cwekey_length[13]) - OFS(cwekey[13])) << 8),
+	DEF_OPT_FUNC_X("cwekey14"                     , OFS(cwekey[14]),                      param_fn, SIZEOF(cwekey[14]) ^ (OFS(cwekey_length[14]) - OFS(cwekey[14])) << 8),
+	DEF_OPT_FUNC_X("cwekey15"                     , OFS(cwekey[15]),                      param_fn, SIZEOF(cwekey[15]) ^ (OFS(cwekey_length[15]) - OFS(cwekey[15])) << 8),
+	DEF_OPT_FUNC_X("cwekey16"                     , OFS(cwekey[16]),                      param_fn, SIZEOF(cwekey[16]) ^ (OFS(cwekey_length[16]) - OFS(cwekey[16])) << 8),
 	DEF_OPT_INT8("forcecwswap"                    , OFS(forcecwswap),                     0),
 	DEF_OPT_INT8("evensa"                         , OFS(evensa),                          0),
 	DEF_OPT_INT8("forceemmg"                      , OFS(forceemmg),                       0),
 	DEF_OPT_INT8("cwpkota"                        , OFS(cwpkota),                         0),
-#endif
-
+	DEF_OPT_INT8("headermode"                     , OFS(headermode),                      1),
 	DEF_OPT_INT8("cak7_mode"                      , OFS(cak7_mode),                       0),
+#endif
+#if defined(READER_NAGRA)
+	DEF_OPT_FUNC_X("cak63nuid"                    , OFS(cak63nuid),                       param_fn, SIZEOF(cak63nuid) ^ (OFS(cak63nuid_length) - OFS(cak63nuid)) << 8),
+	DEF_OPT_FUNC_X("cak63cwekey"                  , OFS(cak63cwekey),                     param_fn, SIZEOF(cak63cwekey) ^ (OFS(cak63cwekey_length) - OFS(cak63cwekey)) << 8),
+#endif
+#if defined(READER_VIDEOGUARD)
+	DEF_OPT_INT8("ndsversion"                     , OFS(ndsversion),                      0),
+	DEF_OPT_INT32("card_startdate_basemonth"      , OFS(card_startdate_basemonth),        1),
+	DEF_OPT_INT32("card_startdate_baseyear"       , OFS(card_startdate_baseyear),         1997),
+	DEF_OPT_INT32("card_expiredate_basemonth"     , OFS(card_expiredate_basemonth),       1),
+	DEF_OPT_INT32("card_expiredate_baseyear"      , OFS(card_expiredate_baseyear),        1997),
 	DEF_OPT_FUNC_X("ins7e"                        , OFS(ins7E),                           ins7E_fn, SIZEOF(ins7E)),
+	DEF_OPT_FUNC_X("ins42"                        , OFS(ins42),                           ins42_fn, SIZEOF(ins42)),
 	DEF_OPT_FUNC_X("ins7e11"                      , OFS(ins7E11),                         ins7E_fn, SIZEOF(ins7E11)),
 	DEF_OPT_FUNC_X("ins2e06"                      , OFS(ins2e06),                         ins7E_fn, SIZEOF(ins2e06)),
 	DEF_OPT_FUNC("k1_generic"                     , OFS(k1_generic),                      des_and_3des_key_fn),
@@ -1851,26 +1379,34 @@ static const struct config_list reader_opts[] =
 	DEF_OPT_INT8("fix07"                          , OFS(fix_07),                          1),
 	DEF_OPT_INT8("fix9993"                        , OFS(fix_9993),                        0),
 	DEF_OPT_INT8("readtiers"                      , OFS(readtiers),                       1),
+#endif
+#ifdef READER_IRDETO
 	DEF_OPT_INT8("force_irdeto"                   , OFS(force_irdeto),                    0),
-	DEF_OPT_INT8("needsemmfirst"                  , OFS(needsemmfirst),                   0),
+#endif
 #ifdef READER_CRYPTOWORKS
 	DEF_OPT_INT8("needsglobalfirst"               , OFS(needsglobalfirst),                0),
 #endif
 	DEF_OPT_UINT32("ecmnotfoundlimit"             , OFS(ecmnotfoundlimit),                0),
 	DEF_OPT_FUNC("ecmwhitelist"                   , 0,                                    ecmwhitelist_fn),
 	DEF_OPT_FUNC("ecmheaderwhitelist"             , 0,                                    ecmheaderwhitelist_fn),
+#ifdef WITH_CARDREADER
 	DEF_OPT_FUNC("detect"                         , 0,                                    detect_fn),
+#ifdef READER_NAGRA
 	DEF_OPT_INT8("nagra_read"                     , OFS(nagra_read),                      0),
 	DEF_OPT_INT8("detect_seca_nagra_tunneled_card", OFS(detect_seca_nagra_tunneled_card), 1),
+#endif
 	DEF_OPT_INT32("mhz"                           , OFS(mhz),                             357),
 	DEF_OPT_INT32("cardmhz"                       , OFS(cardmhz),                         357),
+#endif
 #ifdef WITH_AZBOX
 	DEF_OPT_INT32("mode"                          , OFS(azbox_mode),                      -1),
 #endif
 	DEF_OPT_FUNC_X("ident"                        , OFS(ftab),                            ftab_fn, FTAB_READER | FTAB_PROVID),
 	DEF_OPT_FUNC_X("chid"                         , OFS(fchid),                           ftab_fn, FTAB_READER | FTAB_CHID),
 	DEF_OPT_FUNC("class"                          , OFS(cltab),                           class_fn),
+#ifdef READER_VIACCESS
 	DEF_OPT_FUNC("aeskeys"                        , 0,                                    aeskeys_fn),
+#endif
 	DEF_OPT_FUNC("group"                          , OFS(grp),                             group_fn),
 	DEF_OPT_FUNC("emmcache"                       , 0,                                    emmcache_fn),
 	DEF_OPT_FUNC_X("blockemm-unknown"             , OFS(blockemm),                        flags_fn, EMM_UNKNOWN),
@@ -1890,7 +1426,9 @@ static const struct config_list reader_opts[] =
 	DEF_OPT_FUNC("blocknano"                      , OFS(b_nano),                          nano_fn),
 	DEF_OPT_INT8("dropbadcws"                     , OFS(dropbadcws),                      0),
 	DEF_OPT_INT8("disablecrccws"                  , OFS(disablecrccws),                   0),
+#ifdef WITH_CARDREADER
 	DEF_OPT_INT32("use_gpio"                      , OFS(use_gpio),                        0),
+#endif
 #ifdef MODULE_PANDORA
 	DEF_OPT_UINT8("pand_send_ecm"                 , OFS(pand_send_ecm),                   0),
 #endif
@@ -1919,19 +1457,25 @@ static const struct config_list reader_opts[] =
 	DEF_OPT_FUNC_X("emu_auproviders"              , OFS(emu_auproviders),                ftab_fn, FTAB_READER | FTAB_EMUAU),
 	DEF_OPT_INT8("emu_datecodedenabled"           , OFS(emu_datecodedenabled),           0),
 #endif
+	DEF_OPT_INT8("resetalways"                    , OFS(resetalways),                     0),
+#ifdef WITH_CARDREADER
 	DEF_OPT_INT8("deprecated"                     , OFS(deprecated),                      0),
+#endif
 	DEF_OPT_INT8("audisabled"                     , OFS(audisabled),                      0),
-	DEF_OPT_INT8("autype"                         , OFS(autype),                          0),
 	DEF_OPT_FUNC("auprovid"                       , 0,                                    auprovid_fn),
-	DEF_OPT_INT8("ndsversion"                     , OFS(ndsversion),                      0),
 	DEF_OPT_FUNC("ratelimitecm"                   , 0,                                    ratelimitecm_fn),
 	DEF_OPT_FUNC("ecmunique"                      , 0,                                    ecmunique_fn),
 	DEF_OPT_FUNC("ratelimittime"                  , 0,                                    ratelimittime_fn),
 	DEF_OPT_FUNC("srvidholdtime"                  , 0,                                    srvidholdtime_fn),
 	DEF_OPT_FUNC("cooldown"                       , 0,                                    cooldown_fn),
+	DEF_OPT_INT32("maxparallel"                   , OFS(maxparallel),                     0),
+	DEF_OPT_FUNC("parallelfactor"                , 0,                                    parallelfactor_fn),
+	DEF_OPT_INT32("paralleltimeout"               , OFS(paralleltimeout),                 1000),
 	DEF_OPT_FUNC("cooldowndelay"                  , 0,                                    cooldowndelay_fn),
 	DEF_OPT_FUNC("cooldowntime"                   , 0,                                    cooldowntime_fn),
+#ifdef READER_VIACCESS
 	DEF_OPT_UINT8("read_old_classes"              , OFS(read_old_classes),                1),
+#endif
 	DEF_LAST_OPT
 };
 
@@ -1953,27 +1497,33 @@ static bool reader_check_setting(const struct config_list *UNUSED(clist), void *
 	static const char *hw_only_settings[] =
 	{
 		"readnano", "resetcycle", "smargopatch", "autospeed", "sc8in1_dtrrts_patch", "boxid","fix07",
-		"fix9993", "rsakey", "deskey", "ins7e", "ins7e11", "ins2e06", "k1_generic", "k1_unique", "force_irdeto", "needsemmfirst", "boxkey",
+		"fix9993", "rsakey", "deskey", "card_startdate_basemonth", "card_startdate_baseyear", "card_expiredate_basemonth", "card_expiredate_baseyear", "ins7e", "ins42", "ins7e11", "ins2e06", "k1_generic", "k1_unique", "force_irdeto", "boxkey",
 		"atr", "detect", "nagra_read", "mhz", "cardmhz", "readtiers", "read_old_classes", "use_gpio", "needsglobalfirst",
 #ifdef READER_NAGRA_MERLIN
-		"mod1", "idird", "cmd0eprov", "mod2", "key3588", "key3460", "key3310", "data50", "mod50", "nuid", "forcepair", "otpcsc", "otacsc", "cwpkcaid", "cwekey0", "cwekey1", "cwekey2", "cwekey3", "cwekey4", "cwekey5", "cwekey6", "cwekey7",
+		"mod1", "idird", "cmd0eprov", "mod2", "key3588", "key3460", "key3310", "data50", "mod50", "nuid", "forcepair", "otpcsc", "otacsc", "cwpkcaid", "headermode", "cwekey0", "cwekey1", "cwekey2", "cwekey3", "cwekey4", "cwekey5", "cwekey6", "cwekey7", "cwekey8", "cwekey9", "cwekey10", "cwekey11", "cwekey12", "cwekey13", "cwekey14", "cwekey15", "cwekey16",
+#endif
+#if defined(READER_NAGRA)
+		"cak63nuid", "cak63cwekey",
 #endif
 #if defined(READER_DRE) || defined(READER_DRECAS)
 		"exec_cmd_file",
 #endif
-#if READER_CONAX
+#ifdef READER_CONAX
 		"cwpkkey",
+#endif
+#if defined(READER_TONGFANG)
+		"tongfang3_deskey", "tongfang3_calibsn", "stbid", "tongfang_boxid",
 #endif
 #ifdef WITH_AZBOX
 		"mode",
 #endif
-		"deprecated", "ndsversion",
+		"resetalways", "deprecated", "ndsversion",
 		0
 	};
 	// These are written only when the reader is network reader
 	static const char *network_only_settings[] =
 	{
-		"user", "inactivitytimeout", "reconnecttimeout", "autype",
+		"user", "inactivitytimeout", "reconnecttimeout",
 		0
 	};
 	if(is_network_reader(reader))
@@ -2060,39 +1610,66 @@ void reader_set_defaults(struct s_reader *rdr)
 	config_list_set_defaults(reader_opts, rdr);
 }
 
-int32_t init_readerdb(void)
+static int32_t free_reader_list(LLIST **list)
 {
-	configured_readers = ll_create("configured_readers");
-	tmp_conf=0;
+	int32_t count = 0;
+	if(!list || !*list)
+		{ return 0; }
+	struct s_reader *rdr;
+	LL_ITER itr = ll_iter_create(*list);
+	while((rdr = ll_iter_next(&itr)))
+	{
+		free_reader(rdr);
+		count++;
+	}
+	ll_destroy(list);
+	return count;
+}
+
+static int32_t load_readerdb(LLIST **out_readers)
+{
 	FILE *fp = open_config_file(cs_srvr);
 	if(!fp)
 	{
-		fp = conf_file(cs_srvr);
-		if (!fp){
-			return 1;
-		}
+		fp = conf_file(cs_srvr); // smod: create a default oscam.server
+		if(!fp)
+			{ return 1; }
 	}
 
 	int32_t tag = 0;
 	char *value, *token;
 
 	if(!cs_malloc(&token, MAXLINESIZE))
-		{ return 1; }
+	{
+		fclose(fp);
+		return 1;
+	}
 
-	if(!configured_readers)
-		configured_readers = ll_create("configured_readers");
+	LLIST *readers = ll_create("configured_readers");
+	if(!readers)
+	{
+		NULLFREE(token);
+		fclose(fp);
+		return 1;
+	}
 
-	if(cfg.cc_cfgfile)
+	if(cfg.cc_cfgfile) // smod: readers from CCcam.cfg
+	{
+		cccamcfg_reader_list = readers;
 		read_cccamcfg(CCCAMCFGREADER);
+		cccamcfg_reader_list = NULL;
+	}
 
 	struct s_reader *rdr;
 	if(!cs_malloc(&rdr, sizeof(struct s_reader)))
 	{
+		free_reader_list(&readers);
 		NULLFREE(token);
+		fclose(fp);
 		return 1;
 	}
 
-	ll_append(configured_readers, rdr);
+	ll_append(readers, rdr);
 	while(fgets(token, MAXLINESIZE, fp))
 	{
 		int32_t l;
@@ -2105,11 +1682,15 @@ int32_t init_readerdb(void)
 			if(rdr->label[0] && rdr->typ)
 			{
 				struct s_reader *newreader;
-				if(cs_malloc(&newreader, sizeof(struct s_reader)))
+				if(!cs_malloc(&newreader, sizeof(struct s_reader)))
 				{
-					ll_append(configured_readers, newreader);
-					rdr = newreader;
+					free_reader_list(&readers);
+					NULLFREE(token);
+					fclose(fp);
+					return 1;
 				}
+				ll_append(readers, newreader);
+				rdr = newreader;
 			}
 			reader_set_defaults(rdr);
 			continue;
@@ -2123,15 +1704,17 @@ int32_t init_readerdb(void)
 		chk_reader(trim(strtolower(token)), trim(value), rdr);
 	}
 	NULLFREE(token);
-	LL_ITER itr = ll_iter_create(configured_readers);
-	while((rdr = ll_iter_next(&itr)) && rdr->from_cccam_cfg)   //free duplicate reader
+	LL_ITER itr = ll_iter_create(readers);
+	while((rdr = ll_iter_next(&itr)) && rdr->from_cccam_cfg) // smod: drop CCcam.cfg readers also defined in oscam.server
 	{
 		struct s_reader *rdr2;
-		LL_ITER iter = ll_iter_create(configured_readers);
-		while((rdr2 = ll_iter_next(&iter))){
+		LL_ITER iter = ll_iter_create(readers);
+		while((rdr2 = ll_iter_next(&iter)))
+		{
 			if(rdr != rdr2 && !strcmp(rdr->device, rdr2->device)
-			   && rdr->r_port == rdr2->r_port && !strcmp(rdr->r_usr,rdr2->r_usr)
-			   && !strcmp(rdr->r_pwd, rdr2->r_pwd)){
+			   && rdr->r_port == rdr2->r_port && !strcmp(rdr->r_usr, rdr2->r_usr)
+			   && !strcmp(rdr->r_pwd, rdr2->r_pwd))
+			{
 				rdr = ll_iter_remove(&itr);
 				free_reader(rdr);
 				break;
@@ -2139,19 +1722,38 @@ int32_t init_readerdb(void)
 		}
 	}
 
-	itr = ll_iter_create(configured_readers);
-	while((rdr = ll_iter_next(&itr)))   //build active readers list
+	itr = ll_iter_create(readers);
+	while((rdr = ll_iter_next(&itr))) // build active readers list
 	{
 		reader_fixups_fn(rdr);
 		module_reader_set(rdr);
 	}
 	fclose(fp);
-	return (0);
+	*out_readers = readers;
+	return 0;
+}
+
+int32_t init_readerdb(void)
+{
+	LLIST *readers = NULL;
+	if(load_readerdb(&readers) != 0)
+	{
+		configured_readers = ll_create("configured_readers");
+		return 1;
+	}
+	configured_readers = readers;
+	return 0;
 }
 
 void free_reader(struct s_reader *rdr)
 {
 	NULLFREE(rdr->emmfile);
+	cs_lock_destroy(__func__, &rdr->parallel_lock);
+	rdr->parallel_slots_size = 0;
+	rdr->parallel_slots_prov_size = 0;
+	NULLFREE(rdr->parallel_slots);
+	NULLFREE(rdr->parallel_slots_prov);
+	ll_destroy_data(&rdr->blocked_services);
 
 	ecm_whitelist_clear(&rdr->ecm_whitelist);
 	ecm_hdr_whitelist_clear(&rdr->ecm_hdr_whitelist);
@@ -2170,6 +1772,7 @@ void free_reader(struct s_reader *rdr)
 
 	caidtab_clear(&rdr->ctab);
 #ifdef CS_CACHEEX
+	cacheex_filter_wrlock();
 	cecspvaluetab_clear(&rdr->cacheex.filter_caidtab);
 #ifdef CS_CACHEEX_AIO
 	caidtab_clear(&rdr->cacheex.localgenerated_only_caidtab);
@@ -2178,6 +1781,7 @@ void free_reader(struct s_reader *rdr)
 	ftab_clear(&rdr->cacheex.lg_only_in_tab);
 	caidvaluetab_clear(&rdr->cacheex.cacheex_nopushafter_tab);
 #endif
+	cacheex_filter_unlock();
 #endif
 	lb_destroy_stats(rdr);
 
@@ -2191,25 +1795,17 @@ void free_reader(struct s_reader *rdr)
 	ll_destroy_data(&rdr->blockemmbylen);
 
 	ll_destroy_data(&rdr->emmstat);
-
+#ifdef READER_VIACCESS
 	aes_clear_entries(&rdr->aes_list);
-
+#endif
 	config_list_gc_values(reader_opts, rdr);
 	add_garbage(rdr);
 }
 
 int32_t free_readerdb(void)
 {
-	int count = 0;
-	struct s_reader *rdr;
-	LL_ITER itr = ll_iter_create(configured_readers);
-	while((rdr = ll_iter_next(&itr)))
-	{
-		free_reader(rdr);
-		count++;
-	}
+	int32_t count = free_reader_list(&configured_readers);
 	cs_log("readerdb %d readers freed", count);
-	ll_destroy(&configured_readers);
 	return count;
 }
 
@@ -2235,15 +1831,228 @@ int32_t write_server(void)
 
 void reload_readerdb(void)
 {
-	struct s_reader *rdr;
+	LLIST *new_readers = NULL;
+	if(load_readerdb(&new_readers) != 0)
+	{
+		cs_log("readerdb reload failed: keeping existing readers");
+		return;
+	}
+
+	cs_readlock(__func__, &readerlist_lock);
+	int32_t cap = ll_count(configured_readers);
+	cs_readunlock(__func__, &readerlist_lock);
+
+	struct s_reader **old_list = NULL;
+	int8_t *saved_enable = NULL;
+	struct s_client **pending_owners = NULL;
+	uint8_t *stop_states = NULL;
+	bool *done_flags = NULL;
+	if(cap > 0)
+	{
+		if(!cs_malloc(&old_list, (size_t)cap * sizeof(*old_list)) ||
+		   !cs_malloc(&saved_enable, (size_t)cap * sizeof(*saved_enable)) ||
+		   !cs_malloc(&pending_owners, (size_t)cap * sizeof(*pending_owners)) ||
+		   !cs_malloc(&stop_states, (size_t)cap * sizeof(*stop_states)) ||
+		   !cs_malloc(&done_flags, (size_t)cap * sizeof(*done_flags)))
+		{
+			NULLFREE(old_list);
+			NULLFREE(saved_enable);
+			NULLFREE(pending_owners);
+			NULLFREE(stop_states);
+			NULLFREE(done_flags);
+			free_reader_list(&new_readers);
+			cs_log("readerdb reload aborted: out of memory");
+			return;
+		}
+	}
+
+	int32_t n = 0;
+	bool ok = true;
+	cs_readlock(__func__, &readerlist_lock);
 	LL_ITER itr = ll_iter_create(configured_readers);
+	struct s_reader *rdr;
 	while((rdr = ll_iter_next(&itr)))
 	{
-		// disable the current reader
-		rdr->enable = 0;
-		restart_cardreader(rdr,1);
+		if(n >= cap)
+		{
+			cs_log("readerdb reload aborted: configured_readers grew concurrently");
+			ok = false;
+			break;
+		}
+		if(!reader_cleanup_try_retire(rdr))
+		{
+			cs_log("readerdb reload aborted: reader %s is already retiring", rdr->label);
+			ok = false;
+			break;
+		}
+		old_list[n] = rdr;
+		saved_enable[n] = rdr->enable;
+		n++;
 	}
-	free_readerdb(); // release the old readerdb
-	init_readerdb(); // reload the new readerdb
+	cs_readunlock(__func__, &readerlist_lock);
+
+	int32_t pending_count = 0;
+	int32_t i;
+	if(ok && n > 0)
+	{
+		int32_t failed_idx = request_stop_cardreaders(old_list, n, pending_owners, stop_states);
+		if(failed_idx >= 0)
+		{
+			cs_log("readerdb reload aborted: failed to schedule shutdown for reader %s", old_list[failed_idx]->label);
+			ok = false;
+		}
+		else
+		{
+			for(i = 0; i < n; i++)
+			{
+				if(stop_states[i] == READER_STOP_PENDING)
+				{
+					pending_count++;
+				}
+			}
+		}
+	}
+
+	if(ok && pending_count > 0)
+	{
+		struct timespec deadline;
+		reader_cleanup_deadline(&deadline, READER_CLEANUP_TIMEOUT_MS);
+		bool waited_all = reader_cleanup_wait_batch(old_list, pending_owners, done_flags, n, &deadline);
+
+		int32_t timed_out = 0;
+		for(i = 0; i < n; i++)
+		{
+			if(stop_states[i] != READER_STOP_PENDING)
+			{
+				continue;
+			}
+			if(done_flags[i])
+			{
+				finish_stop_cardreader(old_list[i]);
+				if(reader_cleanup_owner(old_list[i]) == NULL)
+				{
+					stop_states[i] = READER_STOP_DONE;
+				}
+				else
+				{
+					done_flags[i] = false;
+					timed_out++;
+				}
+			}
+			else
+			{
+				timed_out++;
+			}
+		}
+
+		if(!waited_all || timed_out > 0)
+		{
+			for(i = 0; i < n; i++)
+			{
+				if(stop_states[i] == READER_STOP_PENDING)
+				{
+					rdr_log(old_list[i], "WARNING: timed out waiting for old reader thread cleanup after %d ms", READER_CLEANUP_TIMEOUT_MS);
+					cs_log("readerdb reload aborted: reader %s cleanup did not complete", old_list[i]->label);
+				}
+			}
+			if(timed_out > 1)
+			{
+				cs_log("readerdb reload aborted: %d readers did not complete cleanup within %d ms", timed_out, READER_CLEANUP_TIMEOUT_MS);
+			}
+			ok = false;
+		}
+	}
+
+	LLIST *old_readers = NULL;
+	if(ok)
+	{
+		cs_writelock(__func__, &readerlist_lock);
+		for(i = 0; i < n; i++)
+		{
+			if(reader_cleanup_owner(old_list[i]) != NULL)
+			{
+				cs_log("readerdb reload aborted: reader %s still has an active owner", old_list[i]->label);
+				ok = false;
+				break;
+			}
+		}
+		int32_t seen = 0;
+		if(ok)
+		{
+			LL_ITER verify_itr = ll_iter_create(configured_readers);
+			while((rdr = ll_iter_next(&verify_itr)))
+			{
+				bool in_snapshot = false;
+				for(i = 0; i < n; i++)
+				{
+					if(old_list[i] == rdr)
+					{
+						in_snapshot = true;
+						break;
+					}
+				}
+				if(!in_snapshot)
+				{
+					cs_log("readerdb reload aborted: reader %s added concurrently", rdr->label);
+					ok = false;
+					break;
+				}
+				seen++;
+			}
+		}
+		if(ok && seen != n)
+		{
+			cs_log("readerdb reload aborted: configured_readers changed concurrently");
+			ok = false;
+		}
+		if(ok)
+		{
+			old_readers = configured_readers;
+			configured_readers = new_readers;
+		}
+		cs_writeunlock(__func__, &readerlist_lock);
+	}
+
+	if(!ok)
+	{
+		for(i = 0; i < n; i++)
+		{
+			uint64_t restart_id = reader_cleanup_get_id(old_list[i]);
+			bool check_unowned = false;
+			bool arm_if_owned = false;
+			if(saved_enable[i])
+			{
+				old_list[i]->enable = saved_enable[i];
+				/* Any enabled reader that lost ownership during retirement (stopped by reload
+				   or exited concurrently) must be restarted; any enabled reader with an
+				   outstanding shutdown gets deferred restart on late cleanup. Readers that
+				   remained operational (NONE or FAILED) stay active while preserving any
+				   previously armed deferred restart. */
+				check_unowned = true;
+				arm_if_owned = (stop_states[i] == READER_STOP_PENDING);
+			}
+			bool restart_now = reader_cleanup_unretire_and_arm(old_list[i], check_unowned, arm_if_owned);
+			if(restart_now && restart_id)
+			{
+				restart_cardreader_by_id(restart_id);
+			}
+		}
+		NULLFREE(old_list);
+		NULLFREE(saved_enable);
+		NULLFREE(pending_owners);
+		NULLFREE(stop_states);
+		NULLFREE(done_flags);
+		free_reader_list(&new_readers);
+		return;
+	}
+
+	NULLFREE(old_list);
+	NULLFREE(saved_enable);
+	NULLFREE(pending_owners);
+	NULLFREE(stop_states);
+	NULLFREE(done_flags);
+
+	int32_t count = free_reader_list(&old_readers); // release the old readerdb
+	cs_log("readerdb %d readers freed", count);
 	init_cardreader(); // start the readers
 }

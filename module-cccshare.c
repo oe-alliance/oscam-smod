@@ -90,7 +90,7 @@ void add_good_bad_sids_by_rdr(struct s_reader *rdr, struct cc_card *card)
 {
 	struct s_sidtab *ptr;
 	int32_t n, i;
-	for(n = 0, ptr = cfg.sidtab; ptr; ptr = ptr->next, n++)
+	for(n = 0, ptr = cfg.sidtab; ptr && n < MAX_SIDBITS; ptr = ptr->next, n++)
 	{
 		if(rdr->sidtabs.ok & ((SIDTABBITS)1 << n))
 		{
@@ -144,11 +144,28 @@ int32_t write_card(struct cc_data *cc, uint8_t *buf, struct cc_card *card, int32
 	// with cccam 2.2.0 we have assigned and rejected sids:
 	int32_t ofs = ext ? 23 : 21;
 
+	// cc_cmd_send() prepends a 4-byte frame header and cc_recv() rejects
+	// packets larger than CC_MAXMSGSIZE, so payload must fit in CC_MAXMSGSIZE - 4.
+	// The node list is mandatory for loop detection and the providers decide what
+	// the peer asks for, only the sid lists are hints: reserve the node space up
+	// front and truncate the sids instead of running past the buffer.
+	const int32_t max_len = CC_MAXMSGSIZE - 4;
+	int32_t nremote = ll_count(card->remote_nodes) + (add_own ? 1 : 0);
+	int32_t nprov = ll_count(card->providers);
+	if(nremote < 0 || nremote > (max_len - ofs - 1) / 8 || nprov < 0 || nprov > (max_len - ofs - 1 - nremote * 8) / 7)
+	{
+		cs_log_dbg(D_TRACE, "card %08X caid %04X too large to serialize (providers=%d, nodes=%d)", card->id, card->caid, nprov, nremote);
+		return 0; // does not fit into a single message, do not share it
+	}
+	int32_t sid_end = max_len - (1 + nremote * 8);
+
 	// write providers:
 	LL_ITER it = ll_iter_create(card->providers);
 	struct cc_provider *prov;
 	while((prov = ll_iter_next(&it)))
 	{
+		if(ofs + 7 > sid_end)
+			{ return 0; }
 		uint32_t prid = prov->prov;
 		buf[ofs + 0] = prid >> 16;
 		buf[ofs + 1] = prid >> 8;
@@ -169,6 +186,8 @@ int32_t write_card(struct cc_data *cc, uint8_t *buf, struct cc_card *card, int32
 			int32_t l;
 			for(l = 0; l < ptr->num_srvid; l++)
 			{
+				if(ofs + 2 > sid_end)
+					{ break; }
 				buf[ofs + 0] = ptr->srvid[l] >> 8;
 				buf[ofs + 1] = ptr->srvid[l] & 0xFF;
 				ofs += 2;
@@ -179,7 +198,7 @@ int32_t write_card(struct cc_data *cc, uint8_t *buf, struct cc_card *card, int32
 
 			// bad sids:
 			int32_t n;
-			for(n = 0, ptr = cfg.sidtab; ptr; ptr = ptr->next, n++)
+			for(n = 0, ptr = cfg.sidtab; ptr && n < MAX_SIDBITS; ptr = ptr->next, n++)
 			{
 				if((cl->sidtabs.no & ((SIDTABBITS)1 << n)) || (card->sidtabno & ((SIDTABBITS)1 << n)))
 				{
@@ -197,6 +216,8 @@ int32_t write_card(struct cc_data *cc, uint8_t *buf, struct cc_card *card, int32
 					{
 						for(l = 0; l < ptr->num_srvid; l++)
 						{
+							if(ofs + 2 > sid_end)
+								{ break; }
 							buf[ofs + 0] = ptr->srvid[l] >> 8;
 							buf[ofs + 1] = ptr->srvid[l] & 0xFF;
 							ofs += 2;
@@ -206,7 +227,7 @@ int32_t write_card(struct cc_data *cc, uint8_t *buf, struct cc_card *card, int32
 						}
 					}
 				}
-				if(buf[22] >= 240)
+				if(buf[22] >= 240 || ofs + 2 > sid_end)
 					{ break; }
 			}
 
@@ -219,6 +240,8 @@ int32_t write_card(struct cc_data *cc, uint8_t *buf, struct cc_card *card, int32
 			struct cc_srvid_block *srvidblock;
 			while((srvid = ll_iter_next(&it)))
 			{
+				if(ofs + 2 > sid_end)
+					{ break; }
 				buf[ofs + 0] = srvid->sid >> 8;
 				buf[ofs + 1] = srvid->sid & 0xFF;
 				ofs += 2;
@@ -231,6 +254,8 @@ int32_t write_card(struct cc_data *cc, uint8_t *buf, struct cc_card *card, int32
 			it = ll_iter_create(card->badsids);
 			while((srvidblock = ll_iter_next(&it)))
 			{
+				if(ofs + 2 > sid_end)
+					{ break; }
 				if(srvidblock->blocked_till > 0)
 				{
 					continue;
@@ -246,18 +271,24 @@ int32_t write_card(struct cc_data *cc, uint8_t *buf, struct cc_card *card, int32
 	}
 
 	// write remote nodes
+	if(ofs + 1 > max_len)
+		{ return 0; }
 	int32_t nremote_ofs = ofs;
 	ofs++;
 	it = ll_iter_create(card->remote_nodes);
 	uint8_t *remote_node;
 	while((remote_node = ll_iter_next(&it)))
 	{
+		if(ofs + 8 > max_len)
+			{ return 0; }
 		memcpy(buf + ofs, remote_node, 8);
 		ofs += 8;
 		buf[nremote_ofs]++;
 	}
 	if(add_own)
 	{
+		if(ofs + 8 > max_len)
+			{ return 0; }
 		memcpy(buf + ofs, cc->node_id, 8);
 		ofs += 8;
 		buf[nremote_ofs]++;
@@ -336,6 +367,9 @@ static int32_t send_card_to_client(struct cc_card *card, struct s_client *cl)
 	struct cc_data *cc = cl->cc;
 	int32_t is_ext = cc->cccam220 && can_use_ext(card);
 	int32_t len = write_card(cc, buf, card, 1, is_ext, is_client_au_allowed(card, cl), cl);
+	if(len <= 0 || len > CC_MAXMSGSIZE - 4)
+		{ return 0; }
+
 	//buf[10] = card->hop-1;
 	buf[11] = new_reshare;
 
@@ -609,7 +643,7 @@ int32_t card_valid_for_client(struct s_client *cl, struct cc_card *card)
 			if(!cl->sidtabs.ok) // no positive services, so ok by default if no negative found
 				{ ok = 1; }
 
-			for(j = 0, ptr = cfg.sidtab; ptr; ptr = ptr->next, j++)
+			for(j = 0, ptr = cfg.sidtab; ptr && j < MAX_SIDBITS; ptr = ptr->next, j++)
 			{
 				if(ptr == card->sidtab)
 				{
@@ -1239,7 +1273,7 @@ void update_card_list(void)
 					cfg.sidtab && (rdr->sidtabs.no || rdr->sidtabs.ok))
 			{
 				struct s_sidtab *ptr;
-				for(j = 0, ptr = cfg.sidtab; ptr; ptr = ptr->next, j++)
+				for(j = 0, ptr = cfg.sidtab; ptr && j < MAX_SIDBITS; ptr = ptr->next, j++)
 				{
 					if(!(rdr->sidtabs.no & ((SIDTABBITS)1 << j)) && (rdr->sidtabs.ok & ((SIDTABBITS)1 << j)))
 					{
@@ -1693,33 +1727,6 @@ void share_updater(void)
 	}
 	for(i = 0; i < CAID_KEY; i++)
 		{ cc_free_reported_carddata(reported_carddatas_list[i], NULL, 0); }
-}
-
-int32_t compare_cards_by_hop(struct cc_card **pcard1, struct cc_card **pcard2)
-{
-	struct cc_card *card1 = (*pcard1), *card2 = (*pcard2);
-
-	int32_t res = card1->hop - card2->hop;
-	if(res) { return res; }
-	res = card1->caid - card2->caid;
-	if(res) { return res; }
-	res = card1->reshare - card2->reshare;
-	if(res) { return res; }
-	res = card1->id - card2->id;
-	return res;
-}
-
-int32_t compare_cards_by_hop_r(struct cc_card **pcard1, struct cc_card **pcard2)
-{
-	return -compare_cards_by_hop(pcard1, pcard2);
-}
-
-struct cc_card **get_sorted_card_copy(LLIST *cards, int32_t reverse, int32_t *size)
-{
-	if(reverse)
-		{ return (struct cc_card **)ll_sort(cards, compare_cards_by_hop_r, size); }
-	else
-		{ return (struct cc_card **)ll_sort(cards, compare_cards_by_hop, size); }
 }
 
 void cccam_init_share(void)

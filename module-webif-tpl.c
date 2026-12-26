@@ -11,8 +11,6 @@
 #include "minilzo/minilzo.h"
 #endif
 
-extern uint8_t cs_http_use_utf8;
-
 /* struct template templates[] that comes from webif/pages.c is recreated as
 	struct tpl tpls[] because we need to add additional fields such as tpl_name_hash
 	and possibly preprocess templates[] struct before using it. */
@@ -144,32 +142,67 @@ void tpl_addVar(struct templatevars *vars, uint8_t addmode, const char *name, co
 	{
 		if((*vars).varsalloc <= (*vars).varscnt)
 		{
-			if(!cs_realloc(&(*vars).names, (*vars).varsalloc * 2 * sizeof(char **))) { return; }
-			if(!cs_realloc(&(*vars).values, (*vars).varsalloc * 2 * sizeof(char **))) { return; }
-			if(!cs_realloc(&(*vars).vartypes, (*vars).varsalloc * 2 * sizeof(uint8_t *))) { return; }
-			(*vars).varsalloc = (*vars).varscnt * 2;
+			uint32_t newalloc = (*vars).varsalloc * 2;
+			char **new_names = realloc((*vars).names, newalloc * sizeof(*new_names));
+			if(!new_names) { return; }
+			(*vars).names = new_names;
+			char **new_values = realloc((*vars).values, newalloc * sizeof(*new_values));
+			if(!new_values) { return; }
+			(*vars).values = new_values;
+			size_t *new_varlens = realloc((*vars).varlens, newalloc * sizeof(*new_varlens));
+			if(!new_varlens) { return; }
+			(*vars).varlens = new_varlens;
+			size_t *new_varallocs = realloc((*vars).varallocs, newalloc * sizeof(*new_varallocs));
+			if(!new_varallocs) { return; }
+			(*vars).varallocs = new_varallocs;
+			uint8_t *new_vartypes = realloc((*vars).vartypes, newalloc * sizeof(*new_vartypes));
+			if(!new_vartypes) { return; }
+			(*vars).vartypes = new_vartypes;
+			(*vars).varsalloc = newalloc;
 		}
-		int32_t len = cs_strlen(name) + 1;
-		if(!cs_malloc(&tmp, len)) { return; }
-		memcpy(tmp, name, len);
+		size_t namelen = cs_strlen(name) + 1;
+		if(!cs_malloc(&tmp, namelen)) { return; }
+		memcpy(tmp, name, namelen);
 		(*vars).names[(*vars).varscnt] = tmp;
-		len = cs_strlen(value) + 1;
-		if(!cs_malloc(&tmp, len))
+		size_t valuelen = cs_strlen(value);
+		size_t alloc = valuelen + 1;
+		if(!cs_malloc(&tmp, alloc))
 		{
 			NULLFREE((*vars).names[(*vars).varscnt]);
 			return;
 		}
-		memcpy(tmp, value, len);
+		memcpy(tmp, value, alloc);
 		(*vars).values[(*vars).varscnt] = tmp;
+		(*vars).varlens[(*vars).varscnt] = valuelen;
+		(*vars).varallocs[(*vars).varscnt] = alloc;
 		(*vars).vartypes[(*vars).varscnt] = addmode;
 		(*vars).varscnt++;
 	}
 	else
 	{
-		int32_t oldlen = 0, newlen = cs_strlen(value);
-		if(addmode == TPLAPPEND || addmode == TPLAPPENDONCE) { oldlen = cs_strlen((*vars).values[i]); }
-		if(!cs_realloc(&((*vars).values[i]), oldlen + newlen + 1)) { return; }
-		memcpy((*vars).values[i] + oldlen, value, newlen + 1);
+		size_t oldlen = 0, newlen = cs_strlen(value);
+		if(addmode == TPLAPPEND || addmode == TPLAPPENDONCE) { oldlen = (*vars).varlens[i]; }
+		if(newlen > SIZE_MAX - oldlen - 1) { return; }
+		size_t needed = oldlen + newlen + 1;
+		if(needed > (*vars).varallocs[i])
+		{
+			size_t newalloc = (*vars).varallocs[i] ? (*vars).varallocs[i] : 1;
+			while(newalloc < needed)
+			{
+				if(newalloc > (SIZE_MAX / 2))
+				{
+					newalloc = needed;
+					break;
+				}
+				newalloc *= 2;
+			}
+			char *newbuf = realloc((*vars).values[i], newalloc);
+			if(!newbuf) { return; }
+			(*vars).values[i] = newbuf;
+			(*vars).varallocs[i] = newalloc;
+		}
+		memmove((*vars).values[i] + oldlen, value, newlen + 1);
+		(*vars).varlens[i] = oldlen + newlen;
 		(*vars).vartypes[i] = addmode;
 	}
 	return;
@@ -191,8 +224,12 @@ static char *tpl_addTmp(struct templatevars *vars, char *value)
 	if(value == NULL) { return ""; }
 	if((*vars).tmpalloc <= (*vars).tmpcnt)
 	{
-		if(!cs_realloc(&(*vars).tmp, (*vars).tmpalloc * 2 * sizeof(char **))) { return value; }
-		(*vars).tmpalloc = (*vars).tmpcnt * 2;
+		if((*vars).tmpalloc > UINT32_MAX / 2) { return value; }
+		uint32_t newalloc = (*vars).tmpalloc ? (*vars).tmpalloc * 2 : 64;
+		char **new_tmp = realloc((*vars).tmp, newalloc * sizeof(*new_tmp));
+		if(!new_tmp) { return value; }
+		(*vars).tmp = new_tmp;
+		(*vars).tmpalloc = newalloc;
 	}
 	(*vars).tmp[(*vars).tmpcnt] = value;
 	(*vars).tmpcnt++;
@@ -205,7 +242,7 @@ static char *tpl_addTmp(struct templatevars *vars, char *value)
 	 free/realloc on this as it will be automatically cleaned!)*/
 void tpl_printf(struct templatevars *vars, uint8_t addmode, const char *varname, const char *fmtstring, ...)
 {
-	uint32_t needed;
+	int needed;
 	char test[1];
 	va_list argptr;
 
@@ -213,10 +250,12 @@ void tpl_printf(struct templatevars *vars, uint8_t addmode, const char *varname,
 	needed = vsnprintf(test, 1, fmtstring, argptr);
 	va_end(argptr);
 
+	if(needed < 0) { return; }
+
 	char *result;
-	if(!cs_malloc(&result, needed + 1)) { return; }
+	if(!cs_malloc(&result, (size_t)needed + 1)) { return; }
 	va_start(argptr, fmtstring);
-	vsnprintf(result, needed + 1, fmtstring, argptr);
+	vsnprintf(result, (size_t)needed + 1, fmtstring, argptr);
 	va_end(argptr);
 
 	if(varname == NULL) { tpl_addTmp(vars, result); }
@@ -251,11 +290,14 @@ char *tpl_getVar(struct templatevars *vars, const char *name)
 			{
 				(*vars).values[i] = result;
 				result[0] = '\0';
+				(*vars).varlens[i] = 0;
 				return result;
 			}
 			else
 			{
 				(*vars).values[i][0] = '\0';
+				(*vars).varlens[i] = 0;
+				(*vars).varallocs[i] = 1;
 				return tpl_addTmp(vars, result);
 			}
 		}
@@ -273,28 +315,47 @@ struct templatevars *tpl_create(void)
 	(*vars).varscnt = 0;
 	(*vars).tmpalloc = 64;
 	(*vars).tmpcnt = 0;
-	if(!cs_malloc(&(*vars).names, (*vars).varsalloc * sizeof(char **)))
+	if(!cs_malloc(&(*vars).names, (*vars).varsalloc * sizeof(*(*vars).names)))
 	{
 		NULLFREE(vars);
 		return NULL;
 	}
-	if(!cs_malloc(&(*vars).values, (*vars).varsalloc * sizeof(char **)))
-	{
-		NULLFREE((*vars).names);
-		NULLFREE(vars);
-		return NULL;
-	}
-	if(!cs_malloc(&(*vars).vartypes, (*vars).varsalloc * sizeof(uint8_t *)))
+	if(!cs_malloc(&(*vars).values, (*vars).varsalloc * sizeof(*(*vars).values)))
 	{
 		NULLFREE((*vars).names);
-		NULLFREE((*vars).values);
 		NULLFREE(vars);
 		return NULL;
 	}
-	if(!cs_malloc(&(*vars).tmp, (*vars).tmpalloc * sizeof(char **)))
+	if(!cs_malloc(&(*vars).varlens, (*vars).varsalloc * sizeof(*(*vars).varlens)))
 	{
 		NULLFREE((*vars).names);
 		NULLFREE((*vars).values);
+		NULLFREE(vars);
+		return NULL;
+	}
+	if(!cs_malloc(&(*vars).varallocs, (*vars).varsalloc * sizeof(*(*vars).varallocs)))
+	{
+		NULLFREE((*vars).names);
+		NULLFREE((*vars).values);
+		NULLFREE((*vars).varlens);
+		NULLFREE(vars);
+		return NULL;
+	}
+	if(!cs_malloc(&(*vars).vartypes, (*vars).varsalloc * sizeof(*(*vars).vartypes)))
+	{
+		NULLFREE((*vars).names);
+		NULLFREE((*vars).values);
+		NULLFREE((*vars).varlens);
+		NULLFREE((*vars).varallocs);
+		NULLFREE(vars);
+		return NULL;
+	}
+	if(!cs_malloc(&(*vars).tmp, (*vars).tmpalloc * sizeof(*(*vars).tmp)))
+	{
+		NULLFREE((*vars).names);
+		NULLFREE((*vars).values);
+		NULLFREE((*vars).varlens);
+		NULLFREE((*vars).varallocs);
 		NULLFREE((*vars).vartypes);
 		NULLFREE(vars);
 		return NULL;
@@ -313,6 +374,8 @@ void tpl_clear(struct templatevars *vars)
 	}
 	NULLFREE((*vars).names);
 	NULLFREE((*vars).values);
+	NULLFREE((*vars).varlens);
+	NULLFREE((*vars).varallocs);
 	NULLFREE((*vars).vartypes);
 	for(i = (*vars).tmpcnt - 1; i >= 0; --i)
 	{
@@ -325,6 +388,13 @@ void tpl_clear(struct templatevars *vars)
 /* Creates a path to a template file. You need to set the resultsize to the correct size of result. */
 char *tpl_getFilePathInSubdir(const char *path, const char *subdir, const char *name, const char *ext, char *result, uint32_t resultsize)
 {
+	if(!result || resultsize == 0) { return result; }
+	result[0] = '\0';
+	if(!path || !subdir || !name || !ext) { return result; }
+	if(strchr(name, '/') || strchr(name, '\\') || strstr(name, ".."))
+		{ return result; }
+	if(subdir[0] == '/' || subdir[0] == '\\' || strstr(subdir, ".."))
+		{ return result; }
 	int path_len = cs_strlen(path);
 	const char *path_fixup = "";
 	if(path_len && path[path_len - 1] != '/')
@@ -333,7 +403,6 @@ char *tpl_getFilePathInSubdir(const char *path, const char *subdir, const char *
 	{
 		snprintf(result, resultsize, "%s%s%s%s%s", path, path_fixup, subdir, name, ext);
 	}
-	else { result[0] = '\0'; }
 	return result;
 }
 
@@ -343,15 +412,18 @@ char *tpl_getTplPath(const char *name, const char *path, char *result, uint32_t 
 }
 
 #define check_conf(CONFIG_VAR, text) \
-		if (config_enabled(CONFIG_VAR) && strncmp(#CONFIG_VAR, text, len) == 0) { ok = 1; break; }
+		if (config_enabled(CONFIG_VAR) && strcmp(#CONFIG_VAR, text) == 0) { ok = 1; break; }
 
-/* Returns an unparsed template either from disk or from internal templates.
-	 Note: You must free() the result after using it and you may get NULL if an error occured!*/
-char *tpl_getUnparsedTpl(const char *name, int8_t removeHeader, const char *subdir)
+/* Returns an unparsed template either from disk (owned=true, caller frees)
+	 or directly borrowed from internal templates (owned=false, do not free). */
+static const char *tpl_getUnparsedTpl_ref(const char *name, int8_t removeHeader, const char *subdir, size_t *out_len, bool *out_owned)
 {
 	int32_t i;
 	char *result;
 	char *tpl_path;
+
+	*out_len = 0;
+	*out_owned = false;
 
 	tpl_path = (cfg.http_piconpath && cs_strlen(name) > 3 && name[0] == 'I' && name[1] == 'C' && name[2] == '_') ? cfg.http_piconpath : cfg.http_tpl;
 
@@ -360,25 +432,28 @@ char *tpl_getUnparsedTpl(const char *name, int8_t removeHeader, const char *subd
 		char path[255];
 		if((cs_strlen(tpl_getFilePathInSubdir(tpl_path, subdir, name, ".tpl", path, 255)) > 0 && file_exists(path))
 				|| (cs_strlen(subdir) > 0
-#ifdef TOUCH
-					&& strcmp(subdir, TOUCH_SUBDIR)
-#endif
 					&& cs_strlen(tpl_getFilePathInSubdir(tpl_path, ""    , name, ".tpl", path, 255)) > 0 && file_exists(path)))
 		{
 			FILE *fp;
 			char buffer[1025];
-			memset(buffer, 0, sizeof(buffer));
 			int32_t readen, allocated = 1025, offset, size = 0;
-			if(!cs_malloc(&result, allocated)) { return NULL; }
+			bool checked_header = false;
 			if((fp = fopen(path, "r")) != NULL)
 			{
+				if(!cs_malloc(&result, allocated))
+				{
+					fclose(fp);
+					return NULL;
+				}
 				// Use as read size sizeof(buffer) - 1 to ensure that buffer is
 				// zero terminated otherwise strstr can segfault!
 				while((readen = fread(buffer, 1, sizeof(buffer) - 1, fp)) > 0)
 				{
+					buffer[readen] = '\0';
 					offset = 0;
-					if(size == 0 && removeHeader)
+					if(!checked_header && removeHeader)
 					{
+						checked_header = true;
 						/* Remove version string from output and check if it is valid for output */
 						char *pch1 = strstr(buffer, "<!--OSCam");
 						if(pch1 != NULL)
@@ -386,23 +461,27 @@ char *tpl_getUnparsedTpl(const char *name, int8_t removeHeader, const char *subd
 							char *pch2 = strstr(pch1, "-->");
 							if(pch2 != NULL)
 							{
-								offset = pch2 - buffer + 4;
-								readen -= offset;
+								offset = (int32_t)(pch2 - buffer) + 3;
+								if(offset < readen && buffer[offset] == '\r') { offset++; }
+								if(offset < readen && buffer[offset] == '\n') { offset++; }
+								readen = (offset < readen) ? (readen - offset) : 0;
 								pch2[0] = '\0';
-								char *ptr1, *ptr2, *saveptr1 = NULL, *saveptr2 = NULL;
-								for(i = 0, ptr1 = strtok_r(pch1 + 10, ";", &saveptr1); (ptr1) && i < 4 ; ptr1 = strtok_r(NULL, ";", &saveptr1), i++)
+								if(pch2 > pch1 + 9 && pch1[9] == ';')
 								{
+									char *ptr1, *ptr2, *saveptr1 = NULL, *saveptr2 = NULL;
+									for(i = 0, ptr1 = strtok_r(pch1 + 10, ";", &saveptr1); (ptr1) && i < 4 ; ptr1 = strtok_r(NULL, ";", &saveptr1), i++)
+									{
 									if(i == 3 && cs_strlen(ptr1) > 2)
 									{
 										int8_t ok = 0;
 										for(ptr2 = strtok_r(ptr1, ",", &saveptr2); (ptr2) && ok == 0 ; ptr2 = strtok_r(NULL, ",", &saveptr2))
 										{
-											size_t len = cs_strlen(ptr2);
 											check_conf(WITH_CARDREADER, ptr2);
 											check_conf(CARDREADER_PHOENIX, ptr2);
 											check_conf(CARDREADER_DRECAS, ptr2);
 											check_conf(CARDREADER_INTERNAL_AZBOX, ptr2);
 											check_conf(CARDREADER_INTERNAL_COOLAPI, ptr2);
+											check_conf(CARDREADER_INTERNAL_AMSMC, ptr2);
 											check_conf(CARDREADER_INTERNAL_SCI, ptr2);
 											check_conf(CARDREADER_SC8IN1, ptr2);
 											check_conf(CARDREADER_MP35, ptr2);
@@ -414,15 +493,15 @@ char *tpl_getUnparsedTpl(const char *name, int8_t removeHeader, const char *subd
 											check_conf(CARDREADER_STAPI5, ptr2);
 											check_conf(WEBIF_LIVELOG, ptr2);
 											check_conf(WEBIF_JQUERY, ptr2);
-											check_conf(TOUCH, ptr2);
+											check_conf(WITH_COMPRESS_WEBIF, ptr2);
 											check_conf(CS_ANTICASC, ptr2);
 											check_conf(CS_CACHEEX, ptr2);
 											check_conf(CS_CACHEEX_AIO, ptr2);
 											check_conf(HAVE_DVBAPI, ptr2);
+											check_conf(WITH_EXTENDED_CW, ptr2);
 											check_conf(WITH_NEUTRINO, ptr2);
 											check_conf(READ_SDT_CHARSETS, ptr2);
 											check_conf(IPV6SUPPORT, ptr2);
-											check_conf(IRDETO_GUESSING, ptr2);
 											check_conf(LCDSUPPORT, ptr2);
 											check_conf(LEDSUPPORT, ptr2);
 											check_conf(MODULE_CAMD33, ptr2);
@@ -438,7 +517,7 @@ char *tpl_getUnparsedTpl(const char *name, int8_t removeHeader, const char *subd
 											check_conf(MODULE_PANDORA, ptr2);
 											check_conf(MODULE_RADEGAST, ptr2);
 											check_conf(MODULE_SERIAL, ptr2);
-											check_conf(MODULE_CW_CYCLE_CHECK, ptr2);
+											check_conf(CW_CYCLE_CHECK, ptr2);
 											check_conf(READER_BULCRYPT, ptr2);
 											check_conf(READER_CONAX, ptr2);
 											check_conf(READER_CRYPTOWORKS, ptr2);
@@ -464,28 +543,39 @@ char *tpl_getUnparsedTpl(const char *name, int8_t removeHeader, const char *subd
 										if(ok == 0)
 										{
 											fclose(fp);
+											*out_len = (size_t)size;
+											*out_owned = true;
 											return result;
 										}
 										break;
-									} // if
-								} // for
+										} // if
+									} // for
+								} // if
 							} // if
 						} // if
 					} // if
+					if(readen == 0) { continue; }
 					if(allocated < size + readen + 1)
 					{
-						allocated += size + 1024;
-						if(!cs_realloc(&result, allocated))
+						int32_t new_allocated = allocated + size + 1024;
+						if(new_allocated < size + readen + 1) { new_allocated = size + readen + 1; }
+						char *new_result = realloc(result, (size_t)new_allocated);
+						if(!new_result)
 						{
+							NULLFREE(result);
 							fclose(fp);
 							return NULL;
 						}
+						result = new_result;
+						allocated = new_allocated;
 					}
 					memcpy(result + size, buffer + offset, readen);
 					size += readen;
 				} // while
 				result[size] = '\0';
 				fclose(fp);
+				*out_len = (size_t)size;
+				*out_owned = true;
 				return result;
 			} // if
 		} // if
@@ -505,47 +595,72 @@ char *tpl_getUnparsedTpl(const char *name, int8_t removeHeader, const char *subd
 	if(found)
 	{
 		const struct tpl *tpl = &tpls[i];
-		if(!cs_malloc(&result, tpl->tpl_data_len + 1)) { return NULL; }  // +1 to accomodate \0 at the end
-		memcpy(result, tpl->tpl_data, tpl->tpl_data_len);
+		*out_len = tpl->tpl_data_len;
+		*out_owned = false;
+		return tpl->tpl_data;
 	}
-	else
-	{
-		if(!cs_malloc(&result, 1)) { return NULL; }  // Return empty string
-	}
+
+	return "";
+}
+
+/* Returns an unparsed template either from disk or from internal templates.
+	 Note: You must free() the result after using it and you may get NULL if an error occured!*/
+char *tpl_getUnparsedTpl(const char *name, int8_t removeHeader, const char *subdir)
+{
+	size_t len = 0;
+	bool owned = false;
+	const char *ref = tpl_getUnparsedTpl_ref(name, removeHeader, subdir, &len, &owned);
+	if(!ref) { return NULL; }
+	if(owned) { return (char *)ref; }
+
+	char *result;
+	if(!cs_malloc(&result, len + 1)) { return NULL; } // +1 to accommodate \0 at the end
+	if(len > 0) { memcpy(result, ref, len); }
+	result[len] = '\0';
 	return result;
 }
 
-/* Returns the specified template with all variables/other templates replaced or an
-	 empty string if the template doesn't exist. Do not free the result yourself, it
-	 will get automatically cleaned up! */
-char *tpl_getTpl(struct templatevars *vars, const char *name)
+#define TPL_MAX_RECURSION_DEPTH 16
+
+static char *tpl_getTpl_depth(struct templatevars *vars, const char *name, int32_t depth)
 {
-	char *tplorg = tpl_getUnparsedTpl(name, 1, tpl_getVar(vars, "SUBDIR"));
-	if(!tplorg) { return ""; }
-	char *tplend = tplorg + cs_strlen(tplorg);
-	char *pch, *pch2, *tpl = tplorg;
+	if(depth >= TPL_MAX_RECURSION_DEPTH) { return ""; }
+	size_t tpllen = 0;
+	bool tpl_owned = false;
+	const char *tplorg = tpl_getUnparsedTpl_ref(name, 1, tpl_getVar(vars, "SUBDIR"), &tpllen, &tpl_owned);
+	if(!tplorg || tpllen == 0)
+	{
+		if(tpl_owned) { free((char *)tplorg); }
+		return "";
+	}
+	const char *tplend = tplorg + tpllen;
+	const char *pch, *pch2, *tpl = tplorg;
 	char varname[33];
 
-	int32_t tmp, respos = 0;
-	int32_t allocated = 2 * cs_strlen(tpl) + 1;
+	size_t tmp, respos = 0;
+	size_t allocated = 2 * tpllen + 1;
 	char *result;
-	if(!cs_malloc(&result, allocated)) { return ""; }
+	if(!cs_malloc(&result, allocated))
+	{
+		if(tpl_owned) { free((char *)tplorg); }
+		return "";
+	}
 
 	while(tpl < tplend)
 	{
-		if(tpl[0] == '#' && tpl[1] == '#' && tpl[2] != '#')
+		if(tpl + 2 < tplend && tpl[0] == '#' && tpl[1] == '#' && tpl[2] != '#')
 		{
 			pch2 = tpl;
 			pch = tpl + 2;
-			while(pch[0] != '\0' && (pch[0] != '#' || pch[1] != '#')) { ++pch; }
-			if(pch - pch2 < 32 && pch[0] == '#' && pch[1] == '#')
+			while(pch + 1 < tplend && (pch[0] != '#' || pch[1] != '#')) { ++pch; }
+			if(pch - pch2 < 32 && pch + 1 < tplend && pch[0] == '#' && pch[1] == '#')
 			{
 				memcpy(varname, pch2 + 2, pch - pch2 - 2);
 				varname[pch - pch2 - 2] = '\0';
 				if(strncmp(varname, "TPL", 3) == 0)
 				{
 					if((*vars).messages > 0 || strncmp(varname, "TPLMESSAGE", 10) != 0)
-						{ pch2 = tpl_getTpl(vars, varname + 3); }
+						{ pch2 = tpl_getTpl_depth(vars, varname + 3, depth + 1); }
 					else { pch2 = ""; }
 				}
 				else
@@ -555,30 +670,52 @@ char *tpl_getTpl(struct templatevars *vars, const char *name)
 				tmp = cs_strlen(pch2);
 				if(tmp + respos + 2 >= allocated)
 				{
-					allocated = tmp + respos + 256;
-					if(!cs_realloc(&result, allocated)) { return ""; }
+					size_t needed = tmp + respos + 256;
+					allocated = (allocated * 2 > needed) ? (allocated * 2) : needed;
+					char *new_result = realloc(result, allocated);
+					if(!new_result)
+					{
+						NULLFREE(result);
+						if(tpl_owned) { free((char *)tplorg); }
+						return "";
+					}
+					result = new_result;
 				}
 				memcpy(result + respos, pch2, tmp);
 				respos += tmp;
 				tpl = pch + 2;
+				continue;
 			}
 		}
-		else
+
+		if(respos + 2 >= allocated)
 		{
-			if(respos + 2 >= allocated)
+			allocated = (allocated * 2 > respos + 256) ? (allocated * 2) : (respos + 256);
+			char *new_result = realloc(result, allocated);
+			if(!new_result)
 			{
-				allocated = respos + 256;
-				if(!cs_realloc(&result, allocated)) { return ""; }
+				NULLFREE(result);
+				if(tpl_owned) { free((char *)tplorg); }
+				return "";
 			}
-			result[respos] = tpl[0];
-			++respos;
-			++tpl;
+			result = new_result;
 		}
+		result[respos] = tpl[0];
+		++respos;
+		++tpl;
 	}
-	NULLFREE(tplorg);
+	if(tpl_owned) { free((char *)tplorg); }
 	result[respos] = '\0';
 	tpl_addTmp(vars, result);
 	return result;
+}
+
+/* Returns the specified template with all variables/other templates replaced or an
+	 empty string if the template doesn't exist. Do not free the result yourself, it
+	 will get automatically cleaned up! */
+char *tpl_getTpl(struct templatevars *vars, const char *name)
+{
+	return tpl_getTpl_depth(vars, name, 0);
 }
 
 /* Saves all templates to the specified paths. Existing files will be overwritten! */
@@ -594,7 +731,7 @@ int32_t tpl_saveIncludedTpls(const char *path)
 		{
 			if(strncmp(tpl->tpl_name, "IC", 2) != 0)
 			{
-				fprintf(fp, "<!--OSCam;%d;%s;%s;%s-->\n", crc32(0, (uint8_t *)tpl->tpl_data, tpl->tpl_data_len), CS_VERSION, CS_SVN_VERSION, tpl->tpl_deps);
+				fprintf(fp, "<!--OSCam;%lu;%s;%s;%s-->\n", (unsigned long)crc32(0L, (uint8_t *)tpl->tpl_data, tpl->tpl_data_len), CS_VERSION, CS_GIT_COMMIT, tpl->tpl_deps);
 			}
 			fwrite(tpl->tpl_data, tpl->tpl_data_len, 1, fp);
 			fclose(fp);
@@ -618,8 +755,9 @@ void tpl_checkOneDirDiskRevisions(const char *subdir)
 		{
 			int8_t error = 1;
 			char *tplorg = tpl_getUnparsedTpl(tpl->tpl_name, 0, subdir);
+			if(!tplorg) { continue; }
 			unsigned long checksum = 0, curchecksum = crc32(0L, (uint8_t *)tpl->tpl_data, tpl->tpl_data_len);
-			char *ifdefs = "", *pch1 = strstr(tplorg, "<!--OSCam");
+			char *pch1 = strstr(tplorg, "<!--OSCam");
 			if(pch1 != NULL)
 			{
 				char *version = "?", *revision = "?";
@@ -627,24 +765,26 @@ void tpl_checkOneDirDiskRevisions(const char *subdir)
 				if(pch2 != NULL)
 				{
 					pch2[0] = '\0';
-					int32_t j;
-					char *ptr1, *saveptr1 = NULL;
-					for(j = 0, ptr1 = strtok_r(pch1 + 10, ";", &saveptr1); (ptr1) && j < 4 ; ptr1 = strtok_r(NULL, ";", &saveptr1), j++)
+					if(pch2 > pch1 + 9 && pch1[9] == ';')
 					{
-						if(j == 0) { checksum = strtoul(ptr1, NULL, 10); }
-						else if(j == 1) { version = ptr1; }
-						else if(j == 2) { revision = ptr1; }
-						else if(j == 3) { ifdefs = ptr1; }
+						int32_t j;
+						char *ptr1, *saveptr1 = NULL;
+						for(j = 0, ptr1 = strtok_r(pch1 + 10, ";", &saveptr1); (ptr1) && j < 3 ; ptr1 = strtok_r(NULL, ";", &saveptr1), j++)
+						{
+							if(j == 0) { checksum = strtoul(ptr1, NULL, 10); }
+							else if(j == 1) { version = ptr1; }
+							else if(j == 2) { revision = ptr1; }
+						}
 					}
 				}
 				if(checksum != curchecksum)
 				{
-					cs_log("WARNING: Your http disk template %s was created for an older revision of OSCam and was changed in original OSCam (%s,r%s). Please consider upgrading it!", path, version, revision);
+					cs_log("WARNING: Your http disk template %s was created for an older revision of OSCam and was changed in original OSCam (%s, %s). Please consider upgrading it!", path, version, revision);
 				}
 				else { error = 0; }
 			}
 			else { cs_log("WARNING: Your http disk template %s is in the old template format without revision info. Please consider upgrading it!", path); }
-			if(error) { cs_log("If you are sure that it is current, add the following line at the beginning of the template to suppress this warning: <!--OSCam;%lu;%s;%s;%s-->", curchecksum, CS_VERSION, CS_SVN_VERSION, ifdefs); }
+			if(error) { cs_log("If you are sure that it is current, add the following line at the beginning of the template to suppress this warning: <!--OSCam;%lu;%s;%s;%s-->", curchecksum, CS_VERSION, CS_GIT_COMMIT, tpl->tpl_deps); }
 			NULLFREE(tplorg);
 		}
 	}
@@ -655,71 +795,76 @@ void tpl_checkDiskRevisions(void)
 {
 	char subdir[255];
 	char dirpath[255];
+	int n;
 	if(cfg.http_tpl)
 	{
 		tpl_checkOneDirDiskRevisions("");
-		DIR *hdir;
-		struct dirent entry;
-		struct dirent *result;
 		struct stat s;
-		if((hdir = opendir(cfg.http_tpl)) != NULL)
+		struct dirent **entries;
+		n = scandir(cfg.http_tpl, &entries, NULL, NULL);
+		if(n==-1)
+			return;
+		while(n--)
 		{
-			while(cs_readdir_r(hdir, &entry, &result) == 0 && result != NULL)
+			if(strcmp(".", entries[n]->d_name) == 0 || strcmp("..", entries[n]->d_name) == 0)
 			{
-				if(strcmp(".", entry.d_name) == 0 || strcmp("..", entry.d_name) == 0)
+				free(entries[n]);
+				continue;
+			}
+			size_t tpl_len = cs_strlen(cfg.http_tpl);
+			const char *sep = (tpl_len > 0 && cfg.http_tpl[tpl_len - 1] != '/') ? "/" : "";
+			int dlen = snprintf(dirpath, sizeof(dirpath), "%s%s%s", cfg.http_tpl, sep, entries[n]->d_name);
+			if(dlen > 0 && (size_t)dlen < sizeof(dirpath) && stat(dirpath, &s) == 0)
+			{
+				if(s.st_mode & S_IFDIR)
 				{
-					continue;
-				}
-				snprintf(dirpath, 255, "%.31s%.31s", cfg.http_tpl, entry.d_name);
-				if(stat(dirpath, &s) == 0)
-				{
-					if(s.st_mode & S_IFDIR)
-					{
-						snprintf(subdir, 255,
+					snprintf(subdir, 255,
 #ifdef WIN32
-								 "%s\\"
+							 "%s\\"
 #else
-								 "%.253s/"
+							 "%.253s/"
 #endif
-								 , entry.d_name);
-						tpl_checkOneDirDiskRevisions(subdir);
-					}
+							 , entries[n]->d_name);
+					tpl_checkOneDirDiskRevisions(subdir);
 				}
 			}
-			closedir(hdir);
+			free(entries[n]);
 		}
+		free(entries);
 	}
 }
 
 /* Helper function for urldecode.*/
-static int32_t x2i(int32_t i)
+static int32_t x2i(unsigned char i)
 {
-	i = toupper(i);
-	i = i - '0';
-	if(i > 9) { i = i - 'A' + '9' + 1; }
-	return i;
+	i = (unsigned char)toupper(i);
+	if(i >= '0' && i <= '9') { return i - '0'; }
+	return i - 'A' + 10;
 }
 
 /* Decodes values in a http url. Note: The original value is modified! */
 void urldecode(char *s)
 {
-	int32_t c, c1, n;
+	int32_t c, n;
 	char *t;
+	if(!s) { return; }
 	t = s;
 	n = cs_strlen(s);
 	while(n > 0)
 	{
-		c = *s++;
+		c = (unsigned char)*s++;
 		if(c == '+') { c = ' '; }
-		else if(c == '%' && n > 2)
+		else if(c == '%' && n > 2 && isxdigit((unsigned char)s[0]) && isxdigit((unsigned char)s[1]))
 		{
-			c = *s++;
-			c1 = c;
-			c = *s++;
-			c = 16 * x2i(c1) + x2i(c);
-			n -= 2;
+			int32_t decoded = 16 * x2i((unsigned char)s[0]) + x2i((unsigned char)s[1]);
+			if(decoded != 0)
+			{
+				c = decoded;
+				s += 2;
+				n -= 2;
+			}
 		}
-		*t++ = c;
+		*t++ = (char)c;
 		n--;
 	}
 	*t = 0;
@@ -729,19 +874,21 @@ void urldecode(char *s)
 char *urlencode(struct templatevars *vars, const char *str)
 {
 	char *buf;
+	if(!str) { return ""; }
 	if(!cs_malloc(&buf, cs_strlen(str) * 3 + 1)) { return ""; }
 	const char *pstr = str;
 	char *pbuf = buf;
 
 	while(*pstr)
 	{
-		if(isalnum((uint8_t)*pstr) || *pstr == '-' || *pstr == '_' || *pstr == '.' || *pstr == '~') { *pbuf++ = *pstr; }
-		else if(*pstr == ' ') { *pbuf++ = '+'; }
+		unsigned char ch = (unsigned char)*pstr;
+		if(isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') { *pbuf++ = (char)ch; }
+		else if(ch == ' ') { *pbuf++ = '+'; }
 		else
 		{
 			*pbuf++ = '%';
-			*pbuf++ = to_hex(*pstr >> 4);
-			*pbuf++ = to_hex(*pstr & 15);
+			*pbuf++ = to_hex(ch >> 4);
+			*pbuf++ = to_hex(ch & 15);
 		}
 		++pstr;
 	}
@@ -758,7 +905,6 @@ char *xml_encode(struct templatevars *vars, const char *chartoencode)
 	if(!chartoencode) { return ""; }
 	int32_t i, pos = 0, len = cs_strlen(chartoencode);
 	char *encoded;
-	char buffer[7];
 	/* In worst case, every character could get converted to 6 chars (we only support ASCII, for Unicode it would be 7)*/
 	if(!cs_malloc(&encoded, len * 6 + 1)) { return ""; }
 	for(i = 0; i < len; ++i)
@@ -783,19 +929,77 @@ char *xml_encode(struct templatevars *vars, const char *chartoencode)
 			pos += 6;
 			break;
 		case '\'':
-			memcpy(encoded + pos, "&#39;", 5);
-			pos += 5;
-			break; // &apos; not supported on older IE
+			memcpy(encoded + pos, "&apos;", 6);
+			pos += 6;
+			break;
+		case '\t':
+			encoded[pos++] = '\t';
+			break;
 		case '\n':
-			memcpy(encoded + pos, "\n", 1);
-			pos += 1;
+			encoded[pos++] = '\n';
+			break;
+		case '\r':
+			memcpy(encoded + pos, "&#13;", 5);
+			pos += 5;
 			break;
 		default:
-			if(tmp < 32 || (cs_http_use_utf8 != 1 && tmp > 127))
+			if(tmp < 32)
 			{
-				snprintf(buffer, 7, "&#%d;", tmp);
-				memcpy(encoded + pos, buffer, cs_strlen(buffer));
-				pos += cs_strlen(buffer);
+				/* XML 1.0 forbids control characters other than HT, LF, CR */
+				break;
+			}
+			else
+			{
+				encoded[pos] = tmp;
+				++pos;
+			}
+		}
+	}
+	/* Reduce to the really needed memory size and store it in the templatevars */
+	if(!cs_realloc(&encoded, pos + 1)) { return ""; }
+	encoded[pos] = '\0';
+	return tpl_addTmp(vars, encoded);
+}
+
+char *json_encode(struct templatevars *vars, const char *chartoencode)
+{
+	if(!chartoencode) { return ""; }
+	int32_t i, pos = 0, len = cs_strlen(chartoencode);
+	char *encoded;
+	char buffer[7];
+	/* In worst case, every character could get converted to 6 chars (\uXXXX) */
+	if(!cs_malloc(&encoded, len * 6 + 1)) { return ""; }
+	for(i = 0; i < len; ++i)
+	{
+		uint8_t tmp = chartoencode[i];
+		switch(tmp)
+		{
+		case '"' :
+			memcpy(encoded + pos, "\\\"", 2);
+			pos += 2;
+			break;
+		case '\\':
+			memcpy(encoded + pos, "\\\\", 2);
+			pos += 2;
+			break;
+		case '\n':
+			memcpy(encoded + pos, "\\n", 2);
+			pos += 2;
+			break;
+		case '\r':
+			memcpy(encoded + pos, "\\r", 2);
+			pos += 2;
+			break;
+		case '\t':
+			memcpy(encoded + pos, "\\t", 2);
+			pos += 2;
+			break;
+		default:
+			if(tmp < 32)
+			{
+				snprintf(buffer, 7, "\\u%04x", tmp);
+				memcpy(encoded + pos, buffer, 6);
+				pos += 6;
 			}
 			else
 			{

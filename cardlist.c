@@ -106,6 +106,18 @@ EMM_UNKNOWN: 8
 SUM EMM for Value
 */
 
+// cak7_mode and force_irdeto only exist in struct s_reader when the matching card system is built in
+#ifdef READER_NAGRA_MERLIN
+#define RDR_CAK7_MODE(rdr) ((rdr)->cak7_mode)
+#else
+#define RDR_CAK7_MODE(rdr) 0
+#endif
+#ifdef READER_IRDETO
+#define RDR_FORCE_IRDETO(rdr) ((rdr)->force_irdeto)
+#else
+#define RDR_FORCE_IRDETO(rdr) 0
+#endif
+
 struct atrlist current;
 
 void findatr(struct s_reader *reader) {
@@ -238,7 +250,7 @@ void findatr(struct s_reader *reader) {
 #endif
 	} else if (strncmp(current.atr, "3B 78 12 00 00 54 C4 03 00 8F F1 90 00", 38) == 0) {
 		/* more providers: ? */
-		if (!reader->force_irdeto) {
+		if (!RDR_FORCE_IRDETO(reader)) {
 			strcpy(current.providername, "ICE CW-Mode");
 #ifdef READER_CRYPTOWORKS
 			reader->needsglobalfirst = 1;
@@ -322,7 +334,7 @@ void findatr(struct s_reader *reader) {
 			// HD+ HD01 RevGC6 (DE) (1830/Sat)
 			strncmp(current.atr, "3F FF 95 00 FF 91 81 71 FE 47 00 44 4E 41 53 50 31 34 32 20 52 65 76 47 43 36 61", 80) == 0 ||
 			// HD+ HD02 (DE) (1843/Sat)
-			(strncmp(current.atr, "3F FF 95 00 FF 91 81 71 A0 47 00 44 4E 41 53 50 31 38 30 20 4D 65 72 30 30 30 28", 80) == 0 && (!reader->cak7_mode))) {
+			(strncmp(current.atr, "3F FF 95 00 FF 91 81 71 A0 47 00 44 4E 41 53 50 31 38 30 20 4D 65 72 30 30 30 28", 80) == 0 && (!RDR_CAK7_MODE(reader)))) {
 		strcpy(current.providername, "Astra HD+ HD01/HD02");
 #ifdef READER_NAGRA
 		if (hd_boxkey[sizeof(hd_boxkey) - 1]) {
@@ -333,14 +345,16 @@ void findatr(struct s_reader *reader) {
 		} else {
 			rdr_log(reader, "no keys built in, use config values boxkey + rsakey");
 		}
+#ifdef READER_NAGRA_MERLIN
 		reader->cak7_mode = 0;
+#endif
 		reader->blockemm = (12 | reader->blockemm);
 #else
 		strcpy(current.info, " - but card system NAGRA not built in!");
 #endif
 	} else if (
 			// HD+ HD02 (DE) (1843/Sat)
-			(strncmp(current.atr, "3F FF 95 00 FF 91 81 71 A0 47 00 44 4E 41 53 50 31 38 30 20 4D 65 72 30 30 30 28", 80) == 0 && (reader->cak7_mode)) ||
+			(strncmp(current.atr, "3F FF 95 00 FF 91 81 71 A0 47 00 44 4E 41 53 50 31 38 30 20 4D 65 72 30 30 30 28", 80) == 0 && (RDR_CAK7_MODE(reader))) ||
 			// HD+ HD03 (DE) (1860/Sat)
 			strncmp(current.atr, "3F FF 95 00 FF 91 81 71 A0 47 00 44 4E 41 53 50 31 39 30 20 4D 65 72 51 32 35 4F", 80) == 0 ||
 			// HD03a (DE) (1860/Sat)
@@ -353,7 +367,7 @@ void findatr(struct s_reader *reader) {
 			strncmp(current.atr, "3F FF 95 00 FF 91 81 71 FE 57 00 44 4E 41 53 50 34 32 30 20 52 65 76 53 36 34 13", 80) == 0 ||
 			// HD05 (DE) (186A/Sat)
 			strncmp(current.atr, "3F FF 95 00 FF 91 81 71 FE 57 00 44 4E 41 53 50 34 35 30 20 52 65 76 57 36 30 14", 80) == 0) {
-		if (reader->cak7_mode) {
+		if (RDR_CAK7_MODE(reader)) {
 			strcpy(current.providername, "Astra HD+ HD02/HD03/HD04/HD05");
 		} else {
 			strcpy(current.providername, "Astra HD+ HD03/HD04/HD05");
@@ -374,8 +388,8 @@ void findatr(struct s_reader *reader) {
 			reader->nuid_length = sizeof(nuid);
 			memcpy(reader->idird, idird, sizeof(idird));
 			reader->idird_length = sizeof(idird);
-			memcpy(reader->cwekey0, cwpk, sizeof(cwpk));
-			reader->cwekey0_length = sizeof(cwpk);
+			memcpy(reader->cwekey[0], cwpk, sizeof(cwpk));
+			reader->cwekey_length[0] = sizeof(cwpk);
 		} else {
 			rdr_log(reader, "no keys built in, use config values mod1 + mod2 + key3588 + data50 + mod50 + nuid + idird + cwekey0");
 		}
@@ -404,8 +418,8 @@ void findatr(struct s_reader *reader) {
 			reader->nuid_length = sizeof(maxtv_nuid);
 			memcpy(reader->idird, maxtv_idird, sizeof(maxtv_idird));
 			reader->idird_length = sizeof(maxtv_idird);
-			memcpy(reader->cwekey0, maxtv_cwpk, sizeof(maxtv_cwpk));
-			reader->cwekey0_length = sizeof(maxtv_cwpk);
+			memcpy(reader->cwekey[0], maxtv_cwpk, sizeof(maxtv_cwpk));
+			reader->cwekey_length[0] = sizeof(maxtv_cwpk);
 		} else {
 			rdr_log(reader, "no keys built in, use config values mod1 + mod2 + key3588 + data50 + mod50 + nuid + idird + cwekey0");
 		}
@@ -507,7 +521,9 @@ void findatr(struct s_reader *reader) {
 			snprintf(buf, 66, "3F FF %i 25 03 10 80 54 B0 01 69 FF 4A 50 70 00 00 4B 57 01 00 00", i);
 			if (strncmp(current.atr, buf, 65) == 0) {
 				strcpy(current.providername, "Sky/Unitymedia V23");
-				reader->boxid = 0x12345678;
+				if (!strlen((char*)reader->ins7E)) {
+					reader->boxid = 0x12345678;
+				}
 				reader->blockemm = (12 | reader->blockemm);
 				current.found = 1;
 				break;
@@ -529,6 +545,25 @@ void findatr(struct s_reader *reader) {
 		if(reader->grp < 1) { reader->grp = 0xFFFFFFFFFFFFFFFFULL; };
 	}
 	return;
+}
+
+#include "oscam-string.h"
+
+/* "current" is shared by all readers, and they start at the same time */
+static pthread_mutex_t current_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void cardlist_identify(struct s_reader *reader)
+{
+	if(!reader->card_atr_length)
+		{ return; }
+
+	SAFE_MUTEX_LOCK(&current_lock);
+	memset(&current, 0, sizeof(current));
+	cs_hexdump(1, reader->card_atr, reader->card_atr_length, current.atr, sizeof(current.atr));
+	findatr(reader);
+	if(current.found == 1)
+		{ rdr_log(reader, "%s %s", current.providername, current.info); }
+	SAFE_MUTEX_UNLOCK(&current_lock);
 }
 
 #endif // WITH_CARDLIST

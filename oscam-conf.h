@@ -177,6 +177,7 @@ void config_set_value(const struct config_sections *conf, char *section, const c
 
 FILE *open_config_file(const char *conf_filename);
 FILE *open_config_file_or_die(const char *conf_filename);
+FILE *open_config_file_optional_or_die(const char *conf_filename);
 FILE *create_config_file(const char *conf_filename);
 bool flush_config_file(FILE *f, const char *conf_filename);
 

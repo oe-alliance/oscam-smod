@@ -834,11 +834,11 @@ int32_t cc_msg_recv(struct s_client *cl, uint8_t *buf, int32_t maxlen)
 	int32_t size = (buf[2] << 8) | buf[3];
 	if(size) // check if any data is expected in msg
 	{
-		if(size > maxlen)
+		if(size > maxlen - 4)
 		{
 			cs_writeunlock(__func__, &cc->lockcmd);
 			cs_log_dbg(cl->typ == 'c' ? D_CLIENT : D_READER, "%s message too big (size=%d max=%d)",
-						getprefix(), size, maxlen);
+						getprefix(), size, maxlen - 4);
 			return 0;
 		}
 
@@ -1298,7 +1298,7 @@ int32_t get_UA_ofs(uint16_t caid)
 		case 0x0D: // CRYPTOWORKS
 			//ofs = 1;
 			//break;
-		case 0x4B: // TONGFANG
+		case 0x4A: // TONGFANG
 		case 0x09: // VIDEOGUARD
 		case 0x0B: // CONAX
 		case 0x18: // NAGRA
@@ -1619,14 +1619,7 @@ struct cc_card *get_matching_card(struct s_client *cl, ECM_REQUEST *cur_er, int8
 			}
 
 			rating = ncard->rating - ncard->hop * HOP_RATING;
-			if(rating < MIN_RATING)
-			{
-				rating = MIN_RATING;
-			}
-			else if(rating > MAX_RATING)
-			{
-				rating = MAX_RATING;
-			}
+			rating = MIN(MAX(rating, MIN_RATING), MAX_RATING);
 
 			if(!ll_count(ncard->providers)) // card has no providers:
 			{
@@ -1645,7 +1638,7 @@ struct cc_card *get_matching_card(struct s_client *cl, ECM_REQUEST *cur_er, int8
 
 				while((provider = ll_iter_next(&it2)))
 				{
-					if(!cur_er->prid || !provider->prov || (provider->prov == cur_er->prid)) // provid matches
+					if(!cur_er->prid || (provider->prov == cur_er->prid)) // provid matches
 					{
 						if(rating > best_rating)
 						{
@@ -2300,24 +2293,6 @@ int32_t is_null_dcw(uint8_t *dcw)
 	return 1;
 }
 
-/*int32_t is_dcw_corrupted(uint8_t *dcw)
-{
-	int32_t i;
-	int32_t c, cs;
-
-	for(i = 0; i < 16; i += 4)
-	{
-		c = (dcw[i] + dcw[i + 1] + dcw[i + 2]) & 0xFF;
-		cs = dcw[i + 3];
-
-		if(cs != c)
-		{
-			return (1);
-		}
-	}
-	return 0;
-}*/
-
 int32_t check_extended_mode(struct s_client *cl, char *msg)
 {
 	// Extended mode: if PARTNER String is ending with [PARAM], extended mode is activated
@@ -2849,11 +2824,11 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 				{
 					uint8_t token[256];
 #ifdef CS_CACHEEX_AIO
-					snprintf((char *)token, sizeof(token), "PARTNER: OSCam v%s, build r%s (%s) [EXT,SID,SLP,LGF]",
+					snprintf((char *)token, sizeof(token), "PARTNER: OSCam %s (%s) [EXT,SID,SLP,LGF]",
 #else
-					snprintf((char *)token, sizeof(token), "PARTNER: OSCam v%s, build r%s (%s) [EXT,SID,SLP]",
+					snprintf((char *)token, sizeof(token), "PARTNER: OSCam %s (%s) [EXT,SID,SLP]",
 #endif
-								CS_VERSION, CS_SVN_VERSION, CS_TARGET);
+								CS_VERSION, CS_TARGET);
 
 					cc_cmd_send(cl, token, cs_strlen((char *)token) + 1, MSG_CW_NOK1);
 				}
@@ -3193,8 +3168,8 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 						}
 
 						uint8_t token[256];
-						snprintf((char *)token, sizeof(token), "PARTNER: OSCam v%s, build r%s (%s)%s",
-								CS_VERSION, CS_SVN_VERSION, CS_TARGET, param);
+						snprintf((char *)token, sizeof(token), "PARTNER: OSCam %s (%s)%s",
+								CS_VERSION, CS_TARGET, param);
 
 						cc_cmd_send(cl, token, cs_strlen((char *)token) + 1, MSG_CW_NOK1);
 					}
@@ -3321,10 +3296,7 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 							add_sid_block(card, &srvid, true);
 						}
 
-						if(card->rating < MIN_RATING)
-						{
-							card->rating = MIN_RATING;
-						}
+						card->rating = MAX(card->rating, MIN_RATING);
 
 						if(cfg.cc_forward_origin_card && card->origin_reader == rdr)
 						{
@@ -3387,7 +3359,7 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 		{
 			if((l - 4) >= 18)
 			{
-				cc_cacheex_push_in(cl, data);
+				cc_cacheex_push_in(cl, data, l - 4);
 			}
 			break;
 		}
@@ -3421,9 +3393,9 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 
 		case MSG_CACHE_FEATURE_TRIGGER:
 		{
-			if((l - 4) >= 2)
+			if((l - 4) >= 4)
 			{
-				cc_cacheex_feature_trigger_in(cl, data);
+				cc_cacheex_feature_trigger_in(cl, data, l - 4);
 			}
 			break;
 		}
@@ -3633,19 +3605,11 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 								cs_log_dbg(D_READER, "%s card %04X is too slow, moving to the end...", getprefix(), card->id);
 								move_card_to_end(cl, card);
 
-								card->rating--;
-								if(card->rating < MIN_RATING)
-								{
-									card->rating = MIN_RATING;
-								}
+								card->rating = MAX(card->rating - 1, MIN_RATING);
 							}
 							else
 							{
-								card->rating++;
-								if(card->rating > MAX_RATING)
-								{
-									card->rating = MAX_RATING;
-								}
+								card->rating = MIN(card->rating + 1, MAX_RATING);
 							}
 						}
 					}
@@ -3893,7 +3857,7 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 			// Unkwon commands... need workout algo
 			if(cl->typ == 'c') // client connection
 			{
-				//switching to an oder version and then disconnect...
+				//switching to an older version and then disconnect...
 				cs_strncpy(cfg.cc_version, version[0], sizeof(cfg.cc_version));
 				ret = -1;
 			}
@@ -4000,7 +3964,7 @@ int32_t cc_recv_chk(struct s_client *cl, uint8_t *dcw, int32_t *rc, uint8_t *buf
 
 	if(buf[1] == MSG_CW_ECM
 #ifdef CS_CACHEEX_AIO
-		 || buf[1] == MSG_CW_ECM_LGF
+		|| buf[1] == MSG_CW_ECM_LGF
 #endif
 	)
 	{
@@ -4148,6 +4112,11 @@ int32_t cc_recv(struct s_client *cl, uint8_t *buf, int32_t l)
 		return -1;
 	}
 
+	if(l > CC_MAXMSGSIZE)
+	{
+		l = CC_MAXMSGSIZE;
+	}
+
 	n = cc_msg_recv(cl, buf, l); // recv and decrypt msg
 	//cs_log_dump_dbg(D_CLIENT, buf, n, "cccam: received %d bytes from %s", n, remote_txt());
 
@@ -4196,7 +4165,7 @@ int32_t cc_recv(struct s_client *cl, uint8_t *buf, int32_t l)
 		n = cc_parse_msg(cl, buf, n);
 		if(n == MSG_CW_ECM || n == MSG_EMM_ACK
 #ifdef CS_CACHEEX_AIO
-			 || n == MSG_CW_ECM_LGF
+			|| n == MSG_CW_ECM_LGF
 #endif
 		)
 		{
@@ -4249,6 +4218,11 @@ int32_t cc_srv_wakeup_readers(struct s_client *cl)
 
 		if(!(rdr->grp & cl->grp))
 		{
+			char rdr_grp[CS_GROUP_FMT_LEN], cl_grp[CS_GROUP_FMT_LEN];
+			cs_log_dbg(D_CLIENT, "cccam: skip reader %s by group filter (reader=%s, client=%s)",
+				rdr->label,
+				cs_fmt_group(rdr_grp, sizeof(rdr_grp), rdr->grp),
+				cs_fmt_group(cl_grp, sizeof(cl_grp), cl->grp));
 			continue;
 		}
 
@@ -4311,7 +4285,11 @@ int32_t cc_srv_connect(struct s_client *cl)
 	setsockopt(cl->udp_fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&keep_alive, sizeof(keep_alive));
 
 	// Create checksum for "O" cccam
-	get_random_bytes(data, 12);
+	if(!get_secure_random_bytes(data, 12))
+	{
+		cs_log("cccam: failed to generate cryptographic connection challenge, closing connection");
+		return -1;
+	}
 	for(i = 0; i < 4; i++)
 	{
 		data[12 + i] = (data[i] + data[4 + i] + data[8 + i]) & 0xff;
@@ -4515,7 +4493,7 @@ int32_t cc_srv_connect(struct s_client *cl)
 	memset(buf, 0, CC_MAXMSGSIZE);
 	i = cc_msg_recv(cl, buf, CC_MAXMSGSIZE - 1);
 
-	if(i < 0)
+	if(i <= 0)
 	{
 		return -1;
 	}
@@ -4822,7 +4800,7 @@ int32_t cc_cli_connect(struct s_client *cl)
 		cs_log_dbg(D_READER, "%s login succeeded", getprefix());
 	}
 
-	cs_log_dbg(D_READER, "cccam: last_s=%ld, last_g=%ld", rdr->last_s, rdr->last_g);
+	cs_log_dbg(D_READER, "cccam: last_s=%" PRId64 ", last_g=%" PRId64, (int64_t)rdr->last_s, (int64_t)rdr->last_g);
 
 	cl->pfd = cl->udp_fd;
 	cs_log_dbg(D_READER, "cccam: pfd=%d", cl->pfd);
@@ -5062,8 +5040,6 @@ void cc_update_nodeid(void)
 
 	cc_node_id[6] = sum >> 8;
 	cc_node_id[7] = sum & 0xff;
-
-	memcpy(cfg.cc_fixed_nodeid, cc_node_id, 8);
 }
 
 bool cccam_forward_origin_card(ECM_REQUEST *er)
@@ -5122,6 +5098,40 @@ bool cccam_client_multics_mode(struct s_client *cl)
 {
 	return cl && cl->cc && ((struct cc_data *)cl->cc)->multics_mode == 2;
 }
+
+static int32_t compare_cards_by_hop(struct cc_card **pcard1, struct cc_card **pcard2)
+{
+	struct cc_card *card1 = (*pcard1), *card2 = (*pcard2);
+
+	int32_t res = card1->hop - card2->hop;
+	if(res) { return res; }
+	res = card1->caid - card2->caid;
+	if(res) { return res; }
+	res = card1->reshare - card2->reshare;
+	if(res) { return res; }
+	res = card1->id - card2->id;
+	return res;
+}
+
+static int32_t compare_cards_by_hop_r(struct cc_card **pcard1, struct cc_card **pcard2)
+{
+	return -compare_cards_by_hop(pcard1, pcard2);
+}
+
+struct cc_card **get_sorted_card_copy(LLIST *cards, int32_t reverse, int32_t *size)
+{
+	if(reverse)
+		{ return (struct cc_card **)ll_sort(cards, compare_cards_by_hop_r, size); }
+	else
+		{ return (struct cc_card **)ll_sort(cards, compare_cards_by_hop, size); }
+}
+
+#ifndef MODULE_CCCSHARE
+/* Stub functions when CCCSHARE is disabled */
+LLIST **get_and_lock_sharelist(void) { return NULL; }
+void unlock_sharelist(void) { }
+void cccam_init_share(void) { }
+#endif
 
 void module_cccam(struct s_module *ph)
 {

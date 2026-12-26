@@ -2,9 +2,31 @@
 
 #include "globals.h"
 #include "module-anticasc.h"
+#include "oscam-failban.h"
 #include "oscam-net.h"
 #include "oscam-string.h"
 #include "oscam-time.h"
+
+static pthread_mutex_t failban_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void cs_failban_lock(void)
+{
+	pthread_mutex_lock(&failban_lock);
+}
+
+void cs_failban_unlock(void)
+{
+	pthread_mutex_unlock(&failban_lock);
+}
+
+int32_t cs_failban_count(void)
+{
+	int32_t count;
+	pthread_mutex_lock(&failban_lock);
+	count = ll_count(cfg.v_list);
+	pthread_mutex_unlock(&failban_lock);
+	return count;
+}
 
 static int32_t cs_check_v(IN_ADDR_T ip, int32_t port, int32_t add, char *info, int32_t acosc_penalty_duration)
 {
@@ -13,6 +35,7 @@ static int32_t cs_check_v(IN_ADDR_T ip, int32_t port, int32_t add, char *info, i
 	if(!(cfg.failbantime || acosc_enabled()))
 		return 0;
 
+	pthread_mutex_lock(&failban_lock);
 	if(!cfg.v_list)
 		{ cfg.v_list = ll_create("v_list"); }
 
@@ -104,12 +127,13 @@ static int32_t cs_check_v(IN_ADDR_T ip, int32_t port, int32_t add, char *info, i
 				{ v_ban_entry->info = cs_strdup(info); }
 
 			ll_iter_insert(&itr, v_ban_entry);
-			cs_log_dbg(D_TRACE, "failban: ban ip %s:%d with timestamp %ld%s%s",
-						cs_inet_ntoa(v_ban_entry->v_ip), v_ban_entry->v_port, v_ban_entry->v_time.time,
+			cs_log_dbg(D_TRACE, "failban: ban ip %s:%d with timestamp %" PRId64 "%s%s",
+						cs_inet_ntoa(v_ban_entry->v_ip), v_ban_entry->v_port, (int64_t)v_ban_entry->v_time.time,
 						info ? ", info: " : "", info ? info : "");
 		}
 	}
 
+	pthread_mutex_unlock(&failban_lock);
 	return result;
 }
 

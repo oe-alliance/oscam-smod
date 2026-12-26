@@ -4,19 +4,27 @@
 
 #include "atr.h"
 #include "../oscam-string.h"
+#include "../oscam-config-null.h"
 
 #if defined(__CYGWIN__)
 #define __reserved
 #define __nullnullterminated
 #include <specstrings.h>
 #include <WinSCard.h>
-#else
+#endif
+
+#if !defined(__CYGWIN__) && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__)
 #include <PCSC/pcsclite.h>
 #include <PCSC/winscard.h>
 #include <PCSC/wintypes.h>
-#if !defined(__APPLE__)
 #include <PCSC/reader.h>
 #endif
+
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+#include "pcsclite.h"
+#include "winscard.h"
+#include "wintypes.h"
+#include "reader.h"
 #endif
 
 #ifndef ERR_INVALID
@@ -41,6 +49,27 @@ struct pcsc_data
 	SCARDHANDLE  hCard;
 	DWORD        dwActiveProtocol;
 };
+
+/* Names of all PC/SC readers, each one terminated by \0, an empty name at the end.
+   The position in this list is the number to use as "device". The caller frees it. */
+char *pcsc_reader_names(void)
+{
+	SCARDCONTEXT hContext;
+	DWORD len = 0;
+	char *names = NULL;
+
+	memset(&hContext, 0, sizeof(hContext));
+	if(SCardEstablishContext(SCARD_SCOPE_SYSTEM, NULL, NULL, &hContext) != SCARD_S_SUCCESS)
+		{ return NULL; }
+
+	if(SCardListReaders(hContext, NULL, NULL, &len) == SCARD_S_SUCCESS && cs_malloc(&names, len + 1))
+	{
+		if(SCardListReaders(hContext, NULL, names, &len) != SCARD_S_SUCCESS)
+			{ NULLFREE(names); }
+	}
+	SCardReleaseContext(hContext);
+	return names;
+}
 
 static int32_t pcsc_init(struct s_reader *pcsc_reader)
 {
@@ -169,6 +198,12 @@ static int32_t pcsc_do_api(struct s_reader *pcsc_reader, const uint8_t *buf, uin
 	dwRecvLength = CTA_RES_LEN;
 
 	struct pcsc_data *crdr_data = pcsc_reader->crdr_data;
+
+	if(pcsc_reader->resetalways)
+	{
+		SCardReconnect(crdr_data->hCard, SCARD_SHARE_EXCLUSIVE, SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,  SCARD_RESET_CARD, &crdr_data->dwActiveProtocol);
+	}
+
 	if(crdr_data->dwActiveProtocol == SCARD_PROTOCOL_T0)
 	{
 		//  explanantion as to why we do the test on buf[4] :
@@ -226,7 +261,7 @@ static int32_t pcsc_activate_card(struct s_reader *pcsc_reader, uint8_t *atr, ui
 	dwAtrLen = sizeof(pbAtr);
 	dwReaderLen = 0;
 
-	rdr_log_dbg(pcsc_reader, D_DEVICE, "PCSC resetting card in (%s) with handle %ld", crdr_data->pcsc_name, (long)(crdr_data->hCard));
+	rdr_log_dbg(pcsc_reader, D_DEVICE, "PCSC resetting card in (%s) with handle %" PRIuPTR, crdr_data->pcsc_name, (uintptr_t)crdr_data->hCard);
 	rv = SCardReconnect(crdr_data->hCard, SCARD_SHARE_EXCLUSIVE, SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,  SCARD_RESET_CARD, &crdr_data->dwActiveProtocol);
 
 	if(rv != SCARD_S_SUCCESS)
@@ -315,7 +350,7 @@ static int32_t pcsc_check_card_inserted(struct s_reader *pcsc_reader)
 		{
 			// we have a card
 			crdr_data->pcsc_has_card = 1;
-			rdr_log(pcsc_reader, "PCSC was opened with handle: %ld", (long)crdr_data->hCard);
+			rdr_log(pcsc_reader, "PCSC was opened with handle: %" PRIuPTR, (uintptr_t)crdr_data->hCard);
 		}
 		else
 		{

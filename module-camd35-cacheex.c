@@ -26,21 +26,35 @@ uint8_t camd35_node_id[8];
                   ((((uint32_t)(n) & 0xFF000000)) >> 24))
 
 #ifdef CS_CACHEEX_AIO
-void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
+void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf, int32_t buflen)
 {
 	int32_t feature = 0;
-	uint16_t i = 20;
+	size_t i = 20;
 	uint8_t filter_count;
-	uint8_t j, k, l, rc;
-	feature = buf[21] | (buf[20] << 8);
+	uint8_t j, k, rc;
+	int32_t l;
 	FTAB *lgonly_tab;
+
+	if(buflen < 24)
+	{
+		return;
+	}
+
+	uint16_t pkt_size = buf[1] | (buf[2] << 8);
+	size_t end = 20 + (size_t)pkt_size;
+	if(end < 24 || (size_t)buflen < end)
+	{
+		return;
+	}
+
+	feature = buf[21] | (buf[20] << 8);
 
 	// check client & cacheex-mode
 	if(
 		!check_client(cl) ||
 		!(
-			(cl->typ == 'c' && cl->account->cacheex.mode > 0) ||
-			(cl->typ == 'p' && cl->reader->cacheex.mode > 0)
+			(cl->typ == 'c' && cl->account && cl->account->cacheex.mode > 0) ||
+			(cl->typ == 'p' && cl->reader && cl->reader->cacheex.mode > 0)
 		)
 	)
 	{
@@ -51,6 +65,10 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 	{
 		// set localgenerated only
 		case 1:
+			if(i + 5 > end)
+			{
+				return;
+			}
 			if(cl->typ == 'c' && (cl->account->cacheex.mode == 2 || cl->account->cacheex.mode == 1))
 			{
 				if(cfg.cacheex_lg_only_remote_settings || cl->account->cacheex.lg_only_remote_settings)
@@ -68,8 +86,17 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 			break;
 		// set localgenerated only caidtab
 		case 2:
+			if(i + 5 > end)
+			{
+				return;
+			}
 			filter_count = buf[i+4];
 			i += 5;
+
+			if((size_t)filter_count * 2 > end - i)
+			{
+				return;
+			}
 
 			memset(&lgonly_tab, 0, sizeof(lgonly_tab));
 
@@ -86,6 +113,7 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 				return;
 			}
 
+			cacheex_filter_wrlock();
 			// remotesettings enabled - replace local settings
 			if(cfg.cacheex_lg_only_remote_settings ||
 				(
@@ -152,11 +180,21 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 					}
 				}
 			}
+			cacheex_filter_unlock();
 			break;
 		// set cacheex_ecm_filter - extended
 		case 4:
+			if(i + 5 > end)
+			{
+				return;
+			}
 			filter_count = buf[i+4];
 			i += 5;
+
+			if((size_t)filter_count * 9 > end - i)
+			{
+				return;
+			}
 
 			CECSPVALUETAB *filter;
 			memset(&filter, 0, sizeof(filter));
@@ -174,6 +212,7 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 				return;
 			}
 
+			cacheex_filter_wrlock();
 			cecspvaluetab_clear(filter);
 
 			for(j = 0; j < filter_count; j++)
@@ -207,6 +246,7 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 					cecspvaluetab_add(filter, &d);
 				}
 			}
+			cacheex_filter_unlock();
 			break;
 		// no push after
 		case 8: ;
@@ -226,57 +266,105 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 				return;
 			}
 
+			if(i + 5 > end)
+			{
+				return;
+			}
 			filter_count = buf[i+4];
 			i += 5;
 
+			if((size_t)filter_count * 4 > end - i)
+			{
+				return;
+			}
+
+			cacheex_filter_wrlock();
 			caidvaluetab_clear(ctab);
 
 			for(j = 0; j < filter_count; j++)
 			{
-				uint16_t caid = 0, value = 0;
-				CAIDVALUETAB_DATA d;
-				memset(&d, 0, sizeof(d));
-
-				caid = b2i(2, buf + i);
-				if(caid == 0xFFFF) caid = -1;
+				uint16_t caid = b2i(2, buf + i);
 				i += 2;
 
-				value = b2i(2, buf + i);
-				if(value == 0xFFFF) value = -1;
+				uint16_t value = b2i(2, buf + i);
 				i += 2;
 
-				if(caid > 0)
+				if(caid && caid != 0xFFFF && value != 0xFFFF)
 				{
+					CAIDVALUETAB_DATA d;
+					memset(&d, 0, sizeof(d));
 					d.caid = caid;
 					d.value = value;
 					caidvaluetab_add(ctab, &d);
 				}
 			}
+			cacheex_filter_unlock();
 			break;
 		// max hop
 		case 16:
+			if(i + 6 > end || buf[24] > INT8_MAX || buf[25] > INT8_MAX)
+			{
+				return;
+			}
 			if(cl->typ == 'c' && (cl->account->cacheex.mode == 2 || cl->account->cacheex.mode == 1) && cl->account->cacheex.allow_maxhop)
 			{
-				cl->account->cacheex.maxhop = buf[24];
-				cl->account->cacheex.maxhop_lg = buf[25];
+				cl->account->cacheex.maxhop = (int8_t)buf[24];
+				cl->account->cacheex.maxhop_lg = (int8_t)buf[25];
 			}
 			else if(cl->typ == 'p' && cl->reader->cacheex.mode == 3 && cl->reader->cacheex.allow_maxhop)
 			{
-				cl->reader->cacheex.maxhop = buf[24];
-				cl->reader->cacheex.maxhop_lg = buf[25];
+				cl->reader->cacheex.maxhop = (int8_t)buf[24];
+				cl->reader->cacheex.maxhop_lg = (int8_t)buf[25];
 			}
 			break;
 		// aio-version
-		case 32:
+		case 32: ;
+			uint16_t payload_size = b2i(2, buf + i + 2);
+			size_t avail = end - (i + 4);
+			size_t max_len = (payload_size > avail) ? avail : payload_size;
 			if(cl->typ == 'c' && cl->account->cacheex.mode > 0)
 			{
 				char *ofs = (char *)buf + i + 4;
-				cs_strncpy(cl->account->cacheex.aio_version, ofs, sizeof(cl->account->cacheex.aio_version));
+				memset(cl->account->cacheex.aio_version, 0, sizeof(cl->account->cacheex.aio_version));
+				if(max_len > 0)
+				{
+					size_t str_len = strnlen(ofs, max_len);
+					if(str_len >= sizeof(cl->account->cacheex.aio_version))
+						str_len = sizeof(cl->account->cacheex.aio_version) - 1;
+					memcpy(cl->account->cacheex.aio_version, ofs, str_len);
+					// sanitize: remove non-printable characters
+					size_t x;
+					for(x = 0; x < str_len; x++)
+					{
+						if(cl->account->cacheex.aio_version[x] < 0x20 || cl->account->cacheex.aio_version[x] > 0x7E)
+						{
+							cl->account->cacheex.aio_version[x] = '\0';
+							break;
+						}
+					}
+				}
 			}
 			else if(cl->typ == 'p' && cl->reader->cacheex.mode > 0)
 			{
 				char *ofs = (char *)buf + i + 4;
-				cs_strncpy(cl->reader->cacheex.aio_version, ofs, sizeof(cl->reader->cacheex.aio_version));
+				memset(cl->reader->cacheex.aio_version, 0, sizeof(cl->reader->cacheex.aio_version));
+				if(max_len > 0)
+				{
+					size_t str_len = strnlen(ofs, max_len);
+					if(str_len >= sizeof(cl->reader->cacheex.aio_version))
+						str_len = sizeof(cl->reader->cacheex.aio_version) - 1;
+					memcpy(cl->reader->cacheex.aio_version, ofs, str_len);
+					// sanitize: remove non-printable characters
+					size_t x;
+					for(x = 0; x < str_len; x++)
+					{
+						if(cl->reader->cacheex.aio_version[x] < 0x20 || cl->reader->cacheex.aio_version[x] > 0x7E)
+						{
+							cl->reader->cacheex.aio_version[x] = '\0';
+							break;
+						}
+					}
+				}
 			}
 			break;
 		// lg_only_tab caid:prov1[,provN][;caid:prov]
@@ -296,9 +384,32 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 				return;
 			}
 
+			if(i + 5 > end)
+			{
+				return;
+			}
 			filter_count = buf[i+4];
 			i += 5;
 
+			{
+				size_t scan = i;
+				for(j = 0; j < filter_count; j++)
+				{
+					if(end - scan < 3)
+					{
+						return;
+					}
+					uint8_t nprids = buf[scan + 2];
+					scan += 3;
+					if(nprids > CS_MAXPROV || (size_t)nprids * 3 > end - scan)
+					{
+						return;
+					}
+					scan += (size_t)nprids * 3;
+				}
+			}
+
+			cacheex_filter_wrlock();
 			// remotesettings enabled - replace local settings
 			if(cfg.cacheex_lg_only_remote_settings ||
 				(
@@ -335,33 +446,30 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 			{
 				for(j = 0; j < filter_count; j++)
 				{
-					FILTER d;
-					memset(&d, 0, sizeof(d));
-
-					d.caid = b2i(2, buf + i);
+					uint16_t caid = b2i(2, buf + i);
 					i += 2;
 
-					d.nprids = b2i(1, buf + i);
+					uint8_t nprids = b2i(1, buf + i);
 					i += 1;
 
-					for(k=0; k < d.nprids; k++)
+					for(k = 0; k < nprids; k++)
 					{
-						d.prids[k] = b2i(3, buf + i);
+						uint32_t prid = b2i(3, buf + i);
 						i += 3;
 
-						if(!chk_ident_filter(d.caid, d.prids[k], lgonly_tab))
+						if(!chk_lg_only_cp(caid, prid, lgonly_tab))
 						{
-							cs_log_dbg(D_CACHEEX, "%04X:%06X not found in local settings - adding them", d.caid, d.prids[k]);
+							cs_log_dbg(D_CACHEEX, "%04X:%06X not found in local settings - adding them", caid, prid);
 
 							for(l = rc = 0; (!rc) && (l < lgonly_tab->nfilts); l++)
 							{
-								if(lgonly_tab->filts[l].caid == d.caid)
+								if(lgonly_tab->filts[l].caid == caid)
 								{
 									rc = 1;
 
-									if(lgonly_tab->filts[l].nprids+1 <= CS_MAXPROV)
+									if(lgonly_tab->filts[l].nprids + 1 <= CS_MAXPROV)
 									{
-										lgonly_tab->filts[l].prids[lgonly_tab->filts[l].nprids] = d.prids[k];
+										lgonly_tab->filts[l].prids[lgonly_tab->filts[l].nprids] = prid;
 										lgonly_tab->filts[l].nprids++;
 									}
 									else
@@ -372,12 +480,18 @@ void camd35_cacheex_feature_trigger_in(struct s_client *cl, uint8_t *buf)
 							}
 							if(!rc)
 							{
+								FILTER d;
+								memset(&d, 0, sizeof(d));
+								d.caid = caid;
+								d.nprids = 1;
+								d.prids[0] = prid;
 								ftab_add(lgonly_tab, &d);
 							}
 						}
 					}
 				}
 			}
+			cacheex_filter_unlock();
 			break;
 		default:
 			return;
@@ -388,13 +502,13 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 {
 	// size: 20 + (feature-bitfield & mask: 2) + payload-size: 2 + feature-payload :x
 	uint16_t size = 20 + 2 + 2;
-	int i = 0;
-	uint8_t j;
-	uint8_t payload[MAX_ECM_SIZE-size];
+	size_t i = 0;
+	size_t j;
+	uint8_t payload[MAX_ECM_SIZE - 20];
 	memset(payload, 0, sizeof(payload));
 
 	// check client & cacheex-mode
-	if(!check_client(cl))
+	if(!check_client(cl) || (mode == 2 && !cl->reader) || (mode == 3 && !cl->account))
 	{
 		return;
 	}
@@ -433,6 +547,7 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			break;
 		// set localgenerated only caidtab; cx-aio < 9.2.6-04
 		case 2: ;
+			cacheex_filter_rdlock();
 			if(mode == 2)
 			{
 				lgonly_tab = &cl->reader->cacheex.lg_only_in_tab;
@@ -447,10 +562,31 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			}
 			else
 			{
+				cacheex_filter_unlock();
 				return;
 			}
 
-			size += (lgonly_tab->nfilts * 2 + 1);
+			if(lgonly_tab->nfilts < 0)
+			{
+				cacheex_filter_unlock();
+				return;
+			}
+
+			uint32_t valid_nfilts = 0;
+			for(j = 0; j < (size_t)lgonly_tab->nfilts; j++)
+			{
+				if(lgonly_tab->filts[j].caid)
+					{ valid_nfilts++; }
+			}
+
+			if(valid_nfilts > 255 || ((size_t)valid_nfilts * 2 + 1) > sizeof(payload) - 4)
+			{
+				cacheex_filter_unlock();
+				cs_log_dbg(D_CACHEEX, "ERROR: too much localgenerated only caidtab-entries (max. 255)");
+				return;
+			}
+
+			size += (uint16_t)(valid_nfilts * 2 + 1);
 			if(size < 32)
 				size = 32;
 
@@ -458,23 +594,13 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			i2b_buf(2, feature, payload + i);
 			i += 2;
 			// payload-size
-			if((lgonly_tab->nfilts * 2 + 1) > (int)sizeof(payload))
-			{
-				cs_log_dbg(D_CACHEEX, "ERROR: too much localgenerated only caidtab-entries (max. 255)");
-				return;
-			}
-			i2b_buf(2, (lgonly_tab->nfilts * 2 + 1), payload + i); // n * caid + ctnum
+			i2b_buf(2, (valid_nfilts * 2 + 1), payload + i); // n * caid + ctnum
 			i += 2;
 			// set payload
-			if(lgonly_tab->nfilts > 255)
-			{
-				cs_log_dbg(D_CACHEEX, "ERROR: too much localgenerated only caidtab-entries (max. 255)");
-				return;
-			}
-			payload[i] = lgonly_tab->nfilts;
+			payload[i] = (uint8_t)valid_nfilts;
 			i += 1;
 
-			for(j = 0; j < lgonly_tab->nfilts; j++)
+			for(j = 0; j < (size_t)lgonly_tab->nfilts; j++)
 			{
 				FILTER *d = &lgonly_tab->filts[j];
 				if(d->caid)
@@ -482,15 +608,13 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 					i2b_buf(2, d->caid, payload + i);
 					i += 2;
 				}
-				else
-				{
-					continue;
-				}
 			}
+			cacheex_filter_unlock();
 			break;
 		// cacchex_ecm_filter extendend
 		case 4: ;
 			CECSPVALUETAB *filter;
+			cacheex_filter_rdlock();
 			if(mode == 2)
 			{
 				filter = &cl->reader->cacheex.filter_caidtab;
@@ -513,10 +637,19 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			}
 			else
 			{
+				cacheex_filter_unlock();
 				return;
 			}
 
-			size += (filter->cevnum * 9 + 1);
+			if(filter->cevnum < 0 || filter->cevnum > 255
+				|| ((size_t)filter->cevnum * 9 + 1) > sizeof(payload) - 4)
+			{
+				cacheex_filter_unlock();
+				cs_log_dbg(D_CACHEEX, "ERROR: too many cacheex_ecm_filter-entries, only 15 default camd3-filters sent");
+				return;
+			}
+
+			size += (uint16_t)(filter->cevnum * 9 + 1);
 			if(size < 32)
 				size = 32;
 
@@ -524,25 +657,20 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			i2b_buf(2, feature, payload + i);
 			i += 2;
 			// payload-size
-			if((filter->cevnum * 9 + 1) > (int)sizeof(payload))
-			{
-				cs_log_dbg(D_CACHEEX, "ERROR: to much cacheex_ecm_filter-entries (max. 63), only 15 default camd3-filters sent");
-				return;
-			}
 			i2b_buf(2, (filter->cevnum * 9 + 1), payload + i); // n * (caid2,mask2,provid3,srvid2) + ctnum1
 			i += 2;
 			// set payload
-			payload[i] = filter->cevnum;
+			payload[i] = (uint8_t)filter->cevnum;
 			i += 1;
 
-			for(j = 0; j < filter->cevnum; j++)
+			for(j = 0; j < (size_t)filter->cevnum; j++)
 			{
 				CECSPVALUETAB_DATA *d = &filter->cevdata[j];
 				if(d->caid)
 				{
 					i2b_buf(2, d->caid, payload + i);
-					i += 2;
 				}
+				i += 2;
 				if(d->cmask)
 				{
 					i2b_buf(2, d->cmask, payload + i);
@@ -561,12 +689,14 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 				}
 				i += 2;
 			}
+			cacheex_filter_unlock();
 
-			camd35_cacheex_send_push_filter(cl, 2);
+			camd35_cacheex_send_push_filter(cl, mode);
 			break;
 		// no push after
 		case 8: ;
 			CAIDVALUETAB *ctab;
+			cacheex_filter_rdlock();
 			if(mode == 2)
 			{
 				ctab = &cl->reader->cacheex.cacheex_nopushafter_tab;
@@ -581,10 +711,31 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			}
 			else
 			{
+				cacheex_filter_unlock();
 				return;
 			}
 
-			size += (ctab->cvnum * 4 + 1);
+			if(ctab->cvnum < 0)
+			{
+				cacheex_filter_unlock();
+				return;
+			}
+
+			uint32_t valid_cvnum = 0;
+			for(j = 0; j < (size_t)ctab->cvnum; j++)
+			{
+				if(ctab->cvdata[j].caid)
+					{ valid_cvnum++; }
+			}
+
+			if(valid_cvnum > 255 || ((size_t)valid_cvnum * 4 + 1) > sizeof(payload) - 4)
+			{
+				cacheex_filter_unlock();
+				cs_log_dbg(D_CACHEEX, "ERROR: too many no push after caidvaluetab-entries");
+				return;
+			}
+
+			size += (uint16_t)(valid_cvnum * 4 + 1);
 			if(size < 32)
 				size = 32;
 
@@ -592,23 +743,13 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			i2b_buf(2, feature, payload + i);
 			i += 2;
 			// payload-size
-			if((ctab->cvnum * 4 + 1) > (int)sizeof(payload))
-			{
-				cs_log_dbg(D_CACHEEX, "ERROR: to much no push after caidtvalueab-entries (max. 255)");
-				return;
-			}
-			i2b_buf(2, (ctab->cvnum * 4 + 1), payload + i); // n * (caid2+value2) + cvnum
+			i2b_buf(2, (valid_cvnum * 4 + 1), payload + i); // n * (caid2+value2) + cvnum
 			i += 2;
 			// set payload
-			if(ctab->cvnum > 255)
-			{
-				cs_log_dbg(D_CACHEEX, "ERROR: to much no push after caidtvalueab-entries (max. 255)");
-				return;
-			}
-			payload[i] = ctab->cvnum;
+			payload[i] = (uint8_t)valid_cvnum;
 			i += 1;
 
-			for(j = 0; j < ctab->cvnum; j++)
+			for(j = 0; j < (size_t)ctab->cvnum; j++)
 			{
 				CAIDVALUETAB_DATA *d = &ctab->cvdata[j];
 				if(d->caid)
@@ -618,11 +759,8 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 					i2b_buf(2, d->value, payload + i);
 					i += 2;
 				}
-				else
-				{
-					continue;
-				}
 			}
+			cacheex_filter_unlock();
 			break;
 		// maxhop
 		case 16:
@@ -639,38 +777,38 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			// set payload
 			if(mode == 2)
 			{
-				if(cl->reader->cacheex.maxhop)
-					payload[i] = cl->reader->cacheex.maxhop;
+				if(cl->reader->cacheex.maxhop > 0)
+					payload[i] = (uint8_t)cl->reader->cacheex.maxhop;
 				else
 					payload[i] = 0;
 				i += 1;
 
-				if(cl->reader->cacheex.maxhop_lg)
-					payload[i] = cl->reader->cacheex.maxhop_lg;
+				if(cl->reader->cacheex.maxhop_lg > 0)
+					payload[i] = (uint8_t)cl->reader->cacheex.maxhop_lg;
 				else
 					payload[i] = 0;
 			}
 			else if(mode == 3)
 			{
-				if(cl->account->cacheex.maxhop)
-					payload[i] = cl->account->cacheex.maxhop;
+				if(cl->account->cacheex.maxhop > 0)
+					payload[i] = (uint8_t)cl->account->cacheex.maxhop;
 				else
 					payload[i] = 0;
 				i += 1;
 
-				if(cl->account->cacheex.maxhop_lg)
-					payload[i] = cl->account->cacheex.maxhop_lg;
+				if(cl->account->cacheex.maxhop_lg > 0)
+					payload[i] = (uint8_t)cl->account->cacheex.maxhop_lg;
 				else
 					payload[i] = 0;
 			}
 			break;
 		// aio-version
 		case 32: ;
-			size += 12;
+			uint8_t token[sizeof(CS_AIO_VERSION)];
+			memset(token, 0, sizeof(token));
+			size += sizeof(token);
 			if(size < 32)
 				size = 32;
-
-			uint8_t token[12];
 
 			// bitfield
 			i2b_buf(2, feature, payload + i);
@@ -690,6 +828,7 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			i2b_buf(2, feature, payload + i);
 			i += 2;
 
+			cacheex_filter_rdlock();
 			if(mode == 2)
 			{
 				lgonly_tab = &cl->reader->cacheex.lg_only_in_tab;
@@ -704,28 +843,56 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			}
 			else
 			{
+				cacheex_filter_unlock();
 				return;
 			}
 
-			char *cx_aio_ftab;
-			cx_aio_ftab = cxaio_ftab_to_buf(lgonly_tab);
-			if(cs_strlen(cx_aio_ftab) > 0 && cx_aio_ftab[0] != '\0')
+			int32_t nfilts = lgonly_tab->nfilts;
+			if(nfilts < 0 || nfilts > 255)
 			{
-				size += cs_strlen(cx_aio_ftab) * sizeof(char);
+				cacheex_filter_unlock();
+				cs_log_dbg(D_CACHEEX, "ERROR: too many lg_only_tab entries (max. 255)");
+				return;
+			}
+
+			char *cx_aio_ftab = cxaio_ftab_to_buf(lgonly_tab);
+			cacheex_filter_unlock();
+			size_t hex_len = cx_aio_ftab ? cs_strlen(cx_aio_ftab) : 0;
+			size_t bin_len = hex_len / 2;
+
+			if(bin_len > 0)
+			{
+				if((bin_len + 1) > sizeof(payload) - 4)
+				{
+					cs_log_dbg(D_CACHEEX, "ERROR: lg_only_tab payload too large (%zu bytes, max %zu)",
+						bin_len + 1, sizeof(payload) - 4);
+					NULLFREE(cx_aio_ftab);
+					return;
+				}
+
+				size += (uint16_t)(bin_len + 1);
 
 				// payload-size
-				i2b_buf(2, cs_strlen(cx_aio_ftab), payload + i);
+				i2b_buf(2, (uint32_t)(bin_len + 1), payload + i);
 				i += 2;
 
 				// filter counter
-				payload[i] = lgonly_tab->nfilts;
+				payload[i] = (uint8_t)nfilts;
 				i += 1;
 
-				for(j=0; j<cs_strlen(cx_aio_ftab); j+=2)
+				for(j = 0; j + 1 < hex_len; j += 2)
 				{
 					payload[i] = (gethexval(cx_aio_ftab[j]) << 4) | gethexval(cx_aio_ftab[j + 1]);
 					i++;
 				}
+			}
+			else
+			{
+				size += 1;
+				i2b_buf(2, 1, payload + i);
+				i += 2;
+				payload[i] = 0;
+				i += 1;
 			}
 
 			if(size < 32)
@@ -737,8 +904,13 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 			return;
 	}
 
-	uint8_t buf[size];
-	memset(buf, 0, sizeof(buf));
+	if(size > MAX_ECM_SIZE || size < 20)
+	{
+		return;
+	}
+
+	uint8_t buf[MAX_ECM_SIZE];
+	memset(buf, 0, size);
 	buf[0] = 0x42;	// camd35_cacheex_feature_trigger
 
 	buf[1] = (size - 20) & 0xFF;
@@ -752,9 +924,13 @@ void camd35_cacheex_feature_trigger(struct s_client *cl, int32_t feature, uint8_
 
 void camd35_cacheex_feature_request_save(struct s_client *cl, uint8_t *buf)
 {
+	if(!check_client(cl))
+		{ return; }
+
+	cl->cacheex_aio_checked = 1;
 	int32_t field = b2i(2, (buf+20));
 
-	if(cl->typ == 'c' && (cl->account->cacheex.mode == 2 || cl->account->cacheex.mode == 1))
+	if(cl->typ == 'c' && cl->account && (cl->account->cacheex.mode == 2 || cl->account->cacheex.mode == 1))
 	{
 		cl->account->cacheex.feature_bitfield = field;
 		// flag 32 => aio-version
@@ -764,7 +940,7 @@ void camd35_cacheex_feature_request_save(struct s_client *cl, uint8_t *buf)
 		}
 	}
 
-	if(cl->typ == 'p' && cl->reader->cacheex.mode == 3)
+	if(cl->typ == 'p' && cl->reader && cl->reader->cacheex.mode == 3)
 	{
 		cl->reader->cacheex.feature_bitfield = field;
 		// flag 32 => aio-version
@@ -774,7 +950,7 @@ void camd35_cacheex_feature_request_save(struct s_client *cl, uint8_t *buf)
 		}
 	}
 
-	if(cl->typ == 'c' && cl->account->cacheex.mode == 3)
+	if(cl->typ == 'c' && cl->account && cl->account->cacheex.mode == 3)
 	{
 		struct s_auth *acc = cl->account;
 		if(acc)
@@ -823,7 +999,7 @@ void camd35_cacheex_feature_request_save(struct s_client *cl, uint8_t *buf)
 			cs_log_dbg(D_CACHEEX, "feature_bitfield save failed - cl, %s", username(cl));
 		}
 	}
-	else if(cl->typ == 'p' && (cl->reader->cacheex.mode == 2 || cl->reader->cacheex.mode == 1))
+	else if(cl->typ == 'p' && cl->reader && (cl->reader->cacheex.mode == 2 || cl->reader->cacheex.mode == 1))
 	{
 		struct s_reader *rdr = cl->reader;
 		if(rdr)
@@ -889,6 +1065,7 @@ void camd35_cacheex_feature_request(struct s_client *cl)
 
 	i2b_buf(2, CACHEEX_FEATURES, buf + i); // set feature-list here
 
+	cl->cacheex_aio_checked = 1;
 	camd35_send_without_timeout(cl, buf, 12); //send adds +20
 }
 
@@ -924,6 +1101,7 @@ void camd35_cacheex_send_push_filter(struct s_client *cl, uint8_t mode)
 	buf[0] = 0x3c;
 	buf[1] = 0xf2;
 
+	cacheex_filter_rdlock();
 	//mode==2 send filters from rdr
 	if(mode == 2 && rdr)
 	{
@@ -945,6 +1123,7 @@ void camd35_cacheex_send_push_filter(struct s_client *cl, uint8_t mode)
 #endif
 	}
 	else {
+		cacheex_filter_unlock();
 		return;
 	}
 
@@ -987,6 +1166,7 @@ void camd35_cacheex_send_push_filter(struct s_client *cl, uint8_t mode)
 		}
 		i += 4;
 	}
+	cacheex_filter_unlock();
 
 	cs_log_dbg(D_CACHEEX, "cacheex: sending push filter request to %s", username(cl));
 	camd35_send_without_timeout(cl, buf, 242); //send adds +20
@@ -1017,6 +1197,7 @@ static void camd35_cacheex_push_filter(struct s_client *cl, uint8_t *buf, uint8_
 		return;
 	}
 
+	cacheex_filter_wrlock();
 	cecspvaluetab_clear(filter);
 	i += 2;
 
@@ -1062,6 +1243,7 @@ static void camd35_cacheex_push_filter(struct s_client *cl, uint8_t *buf, uint8_
 		}
 		i += 4;
 	}
+	cacheex_filter_unlock();
 
 	cs_log_dbg(D_CACHEEX, "cacheex: received push filter request from %s", username(cl));
 }
@@ -1092,7 +1274,7 @@ static int32_t camd35_cacheex_push_chk(struct s_client *cl, ECM_REQUEST *er)
 		}
 	}
 
-	//if(chk_is_null_nodeid(remote_node,8)){
+	//if(chk_is_null_nodeid(remote_node)){
 	if(!cl->ncd_skey[8])
 	{
 		cs_log_dbg(D_CACHEEX, "cacheex: NO peer_node_id got yet, skip!");
@@ -1232,17 +1414,21 @@ static int32_t camd35_cacheex_push_out(struct s_client *cl, struct ecm_request_t
 	return res;
 }
 
-static void camd35_cacheex_push_in(struct s_client *cl, uint8_t *buf)
+static void camd35_cacheex_push_in(struct s_client *cl, uint8_t *buf, int32_t buflen)
 {
+	if(buflen < 20)
+		{ return; }
+
 	int8_t rc = buf[3];
 	if(rc != E_FOUND && rc != E_UNHANDLED)  //Maybe later we could support other rcs
 		{ return; }
 
 	ECM_REQUEST *er;
 	uint16_t size = buf[1] | (buf[2] << 8);
-	if(size < sizeof(er->ecmd5) + sizeof(er->csp_hash) + sizeof(er->cw))
+	const size_t base_size = sizeof(er->ecmd5) + sizeof(er->csp_hash) + sizeof(er->cw);
+	if(size < base_size || (size_t)buflen < 20 + (size_t)size)
 	{
-		cs_log_dbg(D_CACHEEX, "cacheex: %s received old cache-push format! data ignored!", username(cl));
+		cs_log_dbg(D_CACHEEX, "cacheex: %s received old or truncated cache-push format! data ignored!", username(cl));
 		return;
 	}
 
@@ -1285,34 +1471,54 @@ static void camd35_cacheex_push_in(struct s_client *cl, uint8_t *buf)
 
 #ifdef CS_CACHEEX_AIO
 	// check incoming cache
-	if(check_client(cl) && cl->typ == 'p' && cl->reader && cl->reader->cacheex.mode == 2
-		&& 	(		(cl->reader->cacheex.filter_caidtab.cevnum > 0 && !chk_csp_ctab(er, &cl->reader->cacheex.filter_caidtab)) // reader cacheex_ecm_filter not matching if set
-				|| 	(cl->reader->cacheex.filter_caidtab.cevnum == 0 && (cl->reader->cacheex.feature_bitfield & 4) && cfg.cacheex_filter_caidtab_aio.cevnum > 0 && !chk_csp_ctab(er, &cfg.cacheex_filter_caidtab_aio)) // global cacheex_ecm_filter_aio not matching if set
-				|| 	(cl->reader->cacheex.filter_caidtab.cevnum == 0 && cfg.cacheex_filter_caidtab_aio.cevnum == 0 && cfg.cacheex_filter_caidtab.cevnum > 0 && !chk_csp_ctab(er, &cfg.cacheex_filter_caidtab)) // global cacheex_ecm_filter not matching if set
-			)
-	)
+	if(check_client(cl) && cl->typ == 'p' && cl->reader && cl->reader->cacheex.mode == 2)
 	{
-		cs_log_dbg(D_CACHEEX, "cacheex: received cache not matching cacheex_ecm_filter => pushing filter again");
-		camd35_cacheex_send_push_filter(cl, 2);	// get cache != cacheex_ecm_filter, send filter again - remote restarted
-		if(cl->reader->cacheex.feature_bitfield & 4)
-			camd35_cacheex_feature_trigger(cl, 4, 2);
-		free_push_in_ecm(er);
-		return;
+		bool filter_mismatch;
+		cacheex_filter_rdlock();
+		CECSPVALUETAB *filter = &cl->reader->cacheex.filter_caidtab;
+		if(filter->cevnum == 0)
+		{
+			if((cl->reader->cacheex.feature_bitfield & 4) && cfg.cacheex_filter_caidtab_aio.cevnum > 0)
+				{ filter = &cfg.cacheex_filter_caidtab_aio; }
+			else
+				{ filter = &cfg.cacheex_filter_caidtab; }
+		}
+		filter_mismatch = (filter->cevnum > 0 && !chk_csp_ctab(er, filter));
+		cacheex_filter_unlock();
+		if(filter_mismatch)
+		{
+			cs_log_dbg(D_CACHEEX, "cacheex: received cache not matching cacheex_ecm_filter => pushing filter again");
+			camd35_cacheex_send_push_filter(cl, 2);	// get cache != cacheex_ecm_filter, send filter again - remote restarted
+			if(cl->reader->cacheex.feature_bitfield & 4)
+				camd35_cacheex_feature_trigger(cl, 4, 2);
+			free_push_in_ecm(er);
+			return;
+		}
 	}
 
-	if(check_client(cl) && cl->typ == 'c' && cl->account && cl->account->cacheex.mode == 3
-		&& 	(		(cl->account->cacheex.filter_caidtab.cevnum > 0 && !chk_csp_ctab(er, &cl->account->cacheex.filter_caidtab)) // account cacheex_ecm_filter not matching if set
-				|| 	(cl->account->cacheex.filter_caidtab.cevnum == 0 && (cl->account->cacheex.feature_bitfield & 4) && cfg.cacheex_filter_caidtab_aio.cevnum > 0 && !chk_csp_ctab(er, &cfg.cacheex_filter_caidtab_aio)) // global cacheex_ecm_filter_aio not matching if set
-				|| 	(cl->account->cacheex.filter_caidtab.cevnum == 0 && cfg.cacheex_filter_caidtab_aio.cevnum == 0 && cfg.cacheex_filter_caidtab.cevnum > 0 && !chk_csp_ctab(er, &cfg.cacheex_filter_caidtab)) // global cacheex_ecm_filter not matching if set
-			)
-	)
+	if(check_client(cl) && cl->typ == 'c' && cl->account && cl->account->cacheex.mode == 3)
 	{
-		cs_log_dbg(D_CACHEEX, "cacheex: received cache not matching cacheex_ecm_filter => pushing filter again");
-		camd35_cacheex_send_push_filter(cl, 3); // get cache != cacheex_ecm_filter, send filter again - remote restarted
-		if(cl->account->cacheex.feature_bitfield & 4)
-			camd35_cacheex_feature_trigger(cl, 4, 3);
-		free_push_in_ecm(er);
-		return;
+		bool filter_mismatch;
+		cacheex_filter_rdlock();
+		CECSPVALUETAB *filter = &cl->account->cacheex.filter_caidtab;
+		if(filter->cevnum == 0)
+		{
+			if((cl->account->cacheex.feature_bitfield & 4) && cfg.cacheex_filter_caidtab_aio.cevnum > 0)
+				{ filter = &cfg.cacheex_filter_caidtab_aio; }
+			else
+				{ filter = &cfg.cacheex_filter_caidtab; }
+		}
+		filter_mismatch = (filter->cevnum > 0 && !chk_csp_ctab(er, filter));
+		cacheex_filter_unlock();
+		if(filter_mismatch)
+		{
+			cs_log_dbg(D_CACHEEX, "cacheex: received cache not matching cacheex_ecm_filter => pushing filter again");
+			camd35_cacheex_send_push_filter(cl, 3); // get cache != cacheex_ecm_filter, send filter again - remote restarted
+			if(cl->account->cacheex.feature_bitfield & 4)
+				camd35_cacheex_feature_trigger(cl, 4, 3);
+			free_push_in_ecm(er);
+			return;
+		}
 	}
 #endif
 
@@ -1326,16 +1532,34 @@ static void camd35_cacheex_push_in(struct s_client *cl, uint8_t *buf)
 
 	//Check auf neues Format:
 	uint8_t *data;
-	if(size > (sizeof(er->ecmd5) + sizeof(er->csp_hash) + sizeof(er->cw)))
+	if(size > base_size)
 	{
-
 		//Read lastnodes:
 		uint8_t count = *ofs;
 		ofs++;
+		size_t rem = (size_t)size - base_size - 1;
 
-#ifndef CS_CACHEEX_AIO
+		if((size_t)count * 8 > rem)
+		{
+			cs_log_dbg(D_CACHEEX, "cacheex: received truncated node list (%u nodes, %zu bytes left), ignored! %s",
+				count, rem, username(cl));
+			free_push_in_ecm(er);
+			return;
+		}
+
+#ifdef CS_CACHEEX_AIO
+		bool is_lg = (rem - (size_t)count * 8 >= 1 && ofs[(size_t)count * 8] == 1);
+		int32_t max_hops = is_lg ? cacheex_maxhop_lg(cl) : cacheex_maxhop(cl);
+		if((int32_t)count > max_hops)
+		{
+			cs_log_dbg(D_CACHEEX, "cacheex: received%s %d nodes (max=%d), ignored! %s",
+				is_lg ? " (lg)" : "", (int32_t)count, max_hops, username(cl));
+			free_push_in_ecm(er);
+			return;
+		}
+#else
 		//check max nodes:
-		if(count > cacheex_maxhop(cl))
+		if((int32_t)count > cacheex_maxhop(cl))
 		{
 			cs_log_dbg(D_CACHEEX, "cacheex: received %d nodes (max=%d), ignored! %s", (int32_t)count, cacheex_maxhop(cl), username(cl));
 			NULLFREE(er);
@@ -1358,32 +1582,18 @@ static void camd35_cacheex_push_in(struct s_client *cl, uint8_t *buf)
 		}
 
 #ifdef CS_CACHEEX_AIO
-		// check byte after nodelist for "localgenerated CW"-flag
-		if(b2i(1, ofs) == 1)
+		// check byte after nodelist for "localgenerated CW"-flag (only if present in packet)
+		if(is_lg)
 		{
 			er->localgenerated = 1;
 			cs_log_dbg(D_CACHEEX, "cacheex: received ECM with localgenerated flag %04X@%06X:%04X %s", er->caid, er->prid, er->srvid, username(cl));
-
-			//check max nodes for lg flagged cw:
-			if(ll_count(er->csp_lastnodes) > cacheex_maxhop_lg(cl))
-			{
-				cs_log_dbg(D_CACHEEX, "cacheex: received (lg) %d nodes (max=%d), ignored! %s", ll_count(er->csp_lastnodes), cacheex_maxhop_lg(cl), username(cl));
-				free_push_in_ecm(er);
-				return;
-			}
 		}
 		// without localgenerated flag
 		else
 		{
-			//check max nodes:
-			if(ll_count(er->csp_lastnodes) > cacheex_maxhop(cl))
-			{
-				cs_log_dbg(D_CACHEEX, "cacheex: received %d nodes (max=%d), ignored! %s", ll_count(er->csp_lastnodes), cacheex_maxhop(cl), username(cl));
-				free_push_in_ecm(er);
-				return;
-			}
-
-			if(
+			bool drop_no_lg;
+			cacheex_filter_rdlock();
+			drop_no_lg =
 				(cl->typ == 'p' && cl->reader && cl->reader->cacheex.mode == 2 && !chk_srvid_localgenerated_only_exception(er) // cx1&2
 					&& (
 						// !aio
@@ -1420,8 +1630,9 @@ static void camd35_cacheex_push_in(struct s_client *cl, uint8_t *buf)
 							)
 						)
 					)
-				)
-			)
+				);
+			cacheex_filter_unlock();
+			if(drop_no_lg)
 			{
 				cs_log_dbg(D_CACHEEX, "cacheex: drop ECM without localgenerated flag %04X@%06X:%04X %s", er->caid, er->prid, er->srvid, username(cl));
 				free_push_in_ecm(er);
@@ -1475,7 +1686,12 @@ static void camd35_cacheex_push_in(struct s_client *cl, uint8_t *buf)
 
 void camd35_cacheex_recv_ce1_cwc_info(struct s_client *cl, uint8_t *buf, int32_t idx)
 {
-	if(!(buf[0] == 0x01 && buf[18] < 0xFF && buf[18] > 0x00)) // cwc info ; normal camd3 ecms send 0xFF but we need no cycletime of 255 ;)
+	bool is_cw_resp = (buf[0] == 0x01
+#ifdef CS_CACHEEX_AIO
+		|| buf[0] == 0x51 || buf[0] == 0x54
+#endif
+	);
+	if(!(is_cw_resp && buf[18] < 0xFF && buf[18] > 0x00)) // cwc info ; normal camd3 ecms send 0xFF but we need no cycletime of 255 ;)
 		return;
 
 	ECM_REQUEST *er = NULL;
@@ -1585,7 +1801,7 @@ void camd35_cacheex_push_send_own_id(struct s_client *cl, uint8_t *mbuf)
 	camd35_send(cl, rbuf, 12); //send adds +20
 }
 
-bool camd35_cacheex_server(struct s_client *client, uint8_t *mbuf)
+bool camd35_cacheex_server(struct s_client *client, uint8_t *mbuf, int32_t n)
 {
 	switch(mbuf[0])
 	{
@@ -1613,17 +1829,19 @@ bool camd35_cacheex_server(struct s_client *client, uint8_t *mbuf)
 		camd35_cacheex_push_receive_remote_id(client, mbuf);
 		break;
 	case 0x3f:  // Cache-push
-		camd35_cacheex_push_in(client, mbuf);
+		camd35_cacheex_push_in(client, mbuf, n);
 		break;
 #ifdef CS_CACHEEX_AIO
 	case 0x40:	// cacheex-features request
-		camd35_cacheex_feature_request_reply(client, mbuf);
+		if(n >= 22)
+			{ camd35_cacheex_feature_request_reply(client, mbuf); }
 		break;
 	case 0x41:	// cacheex-features answer
-		// camd35_cacheex_feature_request_save(client, mbuf);
+		if(n >= 22)
+			{ camd35_cacheex_feature_request_save(client, mbuf); }
 		break;
 	case 0x42:	// cacheex-feature trigger in
-		camd35_cacheex_feature_trigger_in(client, mbuf);
+		camd35_cacheex_feature_trigger_in(client, mbuf, n);
 		break;
 #endif
 	default:
@@ -1632,7 +1850,7 @@ bool camd35_cacheex_server(struct s_client *client, uint8_t *mbuf)
 	return 1; // Processed by cacheex
 }
 
-bool camd35_cacheex_recv_chk(struct s_client *client, uint8_t *buf)
+bool camd35_cacheex_recv_chk(struct s_client *client, uint8_t *buf, int32_t buflen)
 {
 	struct s_reader *rdr = client->reader;
 	switch(buf[0])
@@ -1657,17 +1875,19 @@ bool camd35_cacheex_recv_chk(struct s_client *client, uint8_t *buf)
 #endif
 		break;
 	case 0x3f:    //cache-push
-		camd35_cacheex_push_in(client, buf);
+		camd35_cacheex_push_in(client, buf, buflen);
 		break;
 #ifdef CS_CACHEEX_AIO
 	case 0x40:	  // cacheex-features request
-		camd35_cacheex_feature_request_reply(client, buf);
+		if(buflen >= 22)
+			{ camd35_cacheex_feature_request_reply(client, buf); }
 		break;
 	case 0x41:	// cacheex-features answer
-		// camd35_cacheex_feature_request_save(client, buf);
+		if(buflen >= 22)
+			{ camd35_cacheex_feature_request_save(client, buf); }
 		break;
 	case 0x42:	// cacheex-feature trigger in
-		camd35_cacheex_feature_trigger_in(client, buf);
+		camd35_cacheex_feature_trigger_in(client, buf, buflen);
 		break;
 #endif
 	default:
